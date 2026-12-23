@@ -166,18 +166,20 @@ cd Gemini-Enterprise-Responses-Bridge
 
 **Windows（CMD 或 PowerShell）**
 
-直接双击运行仓库根目录下的 `start.bat`，或在 PowerShell 中使用守护脚本管理后台进程：
+双击仓库根目录的 `start.bat` 在前台运行，异常退出时最多自动重试 3 次。也可以在 CMD 或 PowerShell 中运行以下命令管理后台进程：
 
 ```powershell
-# 启动后台守护进程（支持异常退出自动拉起与公网隧道连接自愈）
-.\start.ps1 -Action start
+# 后台启动
+.\start.bat -Action start
 
-# 查看服务与隧道当前运行状态
-.\start.ps1 -Action status
+# 查看服务、浏览器连接和请求状态
+.\start.bat -Action status
 
 # 停止后台服务
-.\start.ps1 -Action stop
+.\stop.bat
 ```
+
+如需指定端口，在每条命令后加上 `-Port 8100`。有任务运行或排队时，停止命令会退出并提示稍后重试。更新代码后重新启动即可检查依赖并同步扩展，随后在浏览器扩展管理页点击重新加载。Windows 无需运行仅适用于 macOS 的 `gateway_restart_daemon.py`。
 
 服务启动后默认监听以下本地地址：
 
@@ -334,7 +336,7 @@ cd Gemini-Enterprise-Responses-Bridge
 5. **SQLite WAL 计量存储与多子密钥限流**
    - `usage_ledger.py` 与 `key_store.py` 基于 SQLite WAL 模式持久化记录每次请求的输入/缓存命中/输出 Token、关联子密钥与等价官方 API 成本；支持细粒度的每密钥并发信号量与自然日配额控制。
 6. **跨平台进程与编码兼容**
-   - `platform_compat.py` 封装了 POSIX `fcntl` 与 Windows `msvcrt` 文件锁、终端 UTF-8/GBK 解码容错、进程树清理以及 `cloudflared` 二进制自动探测，保障 macOS、Windows 与 Linux 行为一致。
+   - `platform_compat.py` 负责终端编码、文件占用时的写入重试、进程识别和可执行文件查找。
 
 <a id="model-routing"></a>
 

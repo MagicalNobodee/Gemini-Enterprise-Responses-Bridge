@@ -10,7 +10,10 @@ from pathlib import Path
 import shutil
 import sqlite3
 import struct
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 import zipfile
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -44,6 +47,14 @@ from schemas import ChatMessage
 from tool_calling import ToolProtocolError, ToolStreamProcessor, parse_assistant_output
 import tunnel_manager
 from web_text import WebTextFilter, clean_web_text
+
+
+@pytest.mark.parametrize("image", ["", r"C:\cloudflared\unrelated.exe"])
+def test_windows_unverified_pid_is_not_terminated(monkeypatch, image):
+    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    monkeypatch.setattr(platform_compat, "_windows_query_pid", lambda pid: (True, image))
+    assert not platform_compat.is_pid_alive(42, "cloudflared")
+    assert platform_compat.is_pid_alive(42)
 
 
 def _tool_spec(name: str = "functions.exec_command") -> dict:
@@ -122,7 +133,7 @@ def test_sqlite_uri_formats_windows_drive_unc_spaces_and_cjk(tmp_path: Path) -> 
     assert win_drive.endswith("?mode=ro")
 
     win_unc = sqlite_file_uri(r"\\fileserver\shared folder\state_5.sqlite", "ro")
-    assert win_unc.startswith("file://fileserver/shared%20folder/state_5.sqlite?mode=ro")
+    assert win_unc == "file:////fileserver/shared%20folder/state_5.sqlite?mode=ro"
 
     cjk_dir = tmp_path / "中文 空格 目录"
     cjk_dir.mkdir()
@@ -138,6 +149,13 @@ def test_sqlite_uri_formats_windows_drive_unc_spaces_and_cjk(tmp_path: Path) -> 
         assert ro_con.execute("SELECT x FROM t").fetchone()[0] == 42
     finally:
         ro_con.close()
+
+
+def test_unc_link_formatting_never_probes_remote_shares(monkeypatch):
+    from types import SimpleNamespace
+    import web_text
+    monkeypatch.setattr(web_text, "os", SimpleNamespace(name="nt", path=None))
+    assert clean_web_text(r"`\\host\share\file.md`") == "[file.md](//host/share/file.md)"
 
 
 @pytest.mark.parametrize("chunk_size", [1, 3, 9, 64, 1024])

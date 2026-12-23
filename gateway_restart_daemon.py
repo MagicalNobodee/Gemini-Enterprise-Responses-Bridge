@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import fcntl
 import json
 import os
 import signal
@@ -25,6 +24,11 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+_LAUNCHD_REQUIRED = (
+    "Gateway restart daemon requires macOS launchd. "
+    "On Windows, wait for idle, then run stop.bat followed by start.bat."
+)
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_LOG_DIR = REPO_ROOT.parent / "logs"
@@ -162,6 +166,8 @@ def fetch_json(
 
 
 def is_launchd_service_loaded(label: str) -> bool:
+    if sys.platform != "darwin":
+        return False
     uid = os.getuid()
     proc = subprocess.run(
         ["launchctl", "print", f"gui/{uid}/{label}"],
@@ -173,6 +179,8 @@ def is_launchd_service_loaded(label: str) -> bool:
 
 
 def restart_launchd_service(label: str) -> Tuple[bool, str]:
+    if sys.platform != "darwin":
+        return False, _LAUNCHD_REQUIRED
     uid = os.getuid()
     domain_target = f"gui/{uid}/{label}"
     proc = subprocess.run(
@@ -289,6 +297,10 @@ class GatewayRestartDaemon:
         return False
 
     def run_once(self) -> int:
+        if self.restart_fn is restart_launchd_service and sys.platform != "darwin":
+            # Never reload a live extension if the configured restart cannot run.
+            self._log(_LAUNCHD_REQUIRED)
+            return 2
         started_mono = time.monotonic()
         consecutive_idle = 0
         last_summary = ""
@@ -414,6 +426,11 @@ class GatewayRestartDaemon:
 
 
 def spawn_detached_daemon(extra_args: Sequence[str], lock_path: Path, state_path: Path) -> int:
+    if sys.platform != "darwin":
+        print(_LAUNCHD_REQUIRED, file=sys.stderr)
+        return 2
+    import fcntl
+
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as lock_fh:
         try:
@@ -455,6 +472,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--spawn", action="store_true", help="Detach into background and return immediately.")
     parser.add_argument("--status", action="store_true", help="Show current daemon lock and status JSON.")
     args = parser.parse_args(argv)
+    if sys.platform != "darwin":
+        print(_LAUNCHD_REQUIRED, file=sys.stderr)
+        return 2
+    import fcntl
 
     if args.status:
         running = False

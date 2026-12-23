@@ -8,14 +8,23 @@ param(
     [switch]$InstallStartup,
     [switch]$UninstallStartup,
     [switch]$Force,
-    [int]$Port = 0
+    [ValidateRange(0, 65535)][int]$Port = 0,
+    [ValidateSet("start", "status", "stop")][string]$Action
 )
 
 $ErrorActionPreference = "Stop"
+# A parent pwsh process may pass PowerShell 7 modules to Windows PowerShell 5.1.
+# Resolve built-in commands from this host before any inherited module paths.
+$env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
+switch ($Action) {
+    "start"  { $Background = $true }
+    "status" { $Status = $true }
+    "stop"   { $Stop = $true }
+}
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
-Set-Location -Path $PSScriptRoot
+Set-Location -LiteralPath $PSScriptRoot
 
 function Resolve-HostPython {
     $candidates = @(
@@ -32,7 +41,7 @@ function Resolve-HostPython {
     }
     foreach ($dir in $extraDirs) {
         $exe = Join-Path $dir.FullName "python.exe"
-        if (Test-Path $exe) {
+        if (Test-Path -LiteralPath $exe) {
             $candidates += , @($exe)
         }
     }
@@ -42,13 +51,13 @@ function Resolve-HostPython {
         $extraArgs = if ($cand.Count -gt 1) { $cand[1..($cand.Count - 1)] } else { @() }
         try {
             $cmdObj = Get-Command $bin -ErrorAction SilentlyContinue
-            if (-not $cmdObj -and -not (Test-Path $bin)) {
+            if (-not $cmdObj -and -not (Test-Path -LiteralPath $bin)) {
                 continue
             }
             $probe = & $bin @extraArgs -c "import sys; assert sys.version_info >= (3, 10); print(sys.executable)" 2>$null
             if ($LASTEXITCODE -eq 0 -and $probe) {
                 $resolvedExe = ($probe | Select-Object -Last 1).Trim()
-                if ($resolvedExe -and (Test-Path $resolvedExe) -and ($resolvedExe -notmatch "WindowsApps\\python")) {
+                if ($resolvedExe -and (Test-Path -LiteralPath $resolvedExe) -and ($resolvedExe -notmatch "WindowsApps\\python")) {
                     return $resolvedExe
                 }
             }
@@ -68,10 +77,13 @@ function Resolve-ActivePort {
     if ($env:BRIDGE_PORT) {
         [void][int]::TryParse($env:BRIDGE_PORT, [ref]$portVal)
     } elseif (Test-Path ".env") {
-        $portLine = Get-Content ".env" -Encoding UTF8 | Where-Object { $_ -match "^\s*BRIDGE_PORT\s*=\s*(\d+)" } | Select-Object -First 1
+        $portLine = Get-Content ".env" -Encoding UTF8 | Where-Object { $_ -cmatch '^\s*(?:export\s+)?BRIDGE_PORT\s*=\s*["'']?\d+["'']?\s*(?:#.*)?$' } | Select-Object -Last 1
         if ($portLine -match "(\d+)") {
             $portVal = [int]$Matches[1]
         }
+    }
+    if ($portVal -lt 1 -or $portVal -gt 65535) {
+        throw "BRIDGE_PORT must be between 1 and 65535."
     }
     return $portVal
 }
@@ -79,7 +91,8 @@ function Resolve-ActivePort {
 function Get-PortListenerPid {
     param([int]$TargetPort)
     try {
-        $conn = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction Stop | Select-Object -First 1
+        $conn = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction Stop |
+            Where-Object { $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::") } | Select-Object -First 1
         if ($conn -and $conn.OwningProcess -gt 0) {
             return [int]$conn.OwningProcess
         }
@@ -87,7 +100,7 @@ function Get-PortListenerPid {
         $lines = netstat -ano 2>$null | Select-String -Pattern "LISTENING"
         foreach ($ln in $lines) {
             $text = $ln.Line.Trim()
-            if ($text -match ":$TargetPort\s+\S+\s+LISTENING\s+(\d+)$") {
+            if ($text -match "^TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0|\[::\]):$TargetPort\s+\S+\s+LISTENING\s+(\d+)$") {
                 return [int]$Matches[1]
             }
         }
@@ -99,7 +112,9 @@ function Get-BridgeLiveStatus {
     param([int]$TargetPort)
     try {
         $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$TargetPort/api/status" -Method Get -TimeoutSec 2 -ErrorAction Stop
-        return $resp
+        if ($resp.status -eq "ok" -and $resp.hub -and $null -ne $resp.hub.in_flight_requests -and $null -ne $resp.hub.queued_requests) {
+            return $resp
+        }
     } catch {
         return $null
     }
@@ -107,19 +122,23 @@ function Get-BridgeLiveStatus {
 
 function Stop-BridgeInstance {
     param([int]$TargetPort, [switch]$ForceStop)
-    $live = Get-BridgeLiveStatus -TargetPort $TargetPort
-    if ($live -and $live.hub -and (-not $ForceStop)) {
-        $inFlight = [int]($live.hub.in_flight_requests)
-        $queued = [int]($live.hub.queued_requests)
-        if (($inFlight -gt 0) -or ($queued -gt 0)) {
-            Write-Host "[Busy] Port $TargetPort currently has in_flight=$inFlight, queued=$queued requests. Pass -Force to stop anyway." -ForegroundColor Yellow
-            exit 2
-        }
-    }
     $oldPid = Get-PortListenerPid -TargetPort $TargetPort
     if ($oldPid -le 0) {
         Write-Host "[Stop] No listener found on port $TargetPort." -ForegroundColor Gray
         return
+    }
+    $live = Get-BridgeLiveStatus -TargetPort $TargetPort
+    if (-not $live -or ($live.server_pid -and [int]$live.server_pid -ne $oldPid)) {
+        throw "Cannot verify Bridge on port $TargetPort. Leaving PID $oldPid untouched."
+    }
+    if (-not $ForceStop) {
+        $inFlight = [int]($live.hub.in_flight_requests)
+        $queued = [int]($live.hub.queued_requests)
+        $busy = [int]($live.hub.active_slots_busy)
+        if (($inFlight -gt 0) -or ($queued -gt 0) -or ($busy -gt 0)) {
+            Write-Host "[Busy] Port $TargetPort has in_flight=$inFlight, queued=$queued, busy=$busy. Pass -Force to stop anyway." -ForegroundColor Yellow
+            exit 2
+        }
     }
     Write-Host "[Stop] Stopping listener on port $TargetPort (PID=$oldPid) ..." -ForegroundColor Yellow
     try {
@@ -132,10 +151,12 @@ function Stop-BridgeInstance {
     }
 }
 
-$StartupVbs = Join-Path ([Environment]::GetFolderPath("Startup")) "Gemini-Enterprise-Bridge.vbs"
+if ($InstallStartup -or $UninstallStartup) {
+    $StartupVbs = Join-Path ([Environment]::GetFolderPath("Startup", "Create")) "Gemini-Enterprise-Bridge.vbs"
+}
 if ($UninstallStartup) {
-    if (Test-Path $StartupVbs) {
-        Remove-Item -Path $StartupVbs -Force
+    if (Test-Path -LiteralPath $StartupVbs) {
+        Remove-Item -LiteralPath $StartupVbs -Force
         Write-Host "[Startup] Removed auto-start entry: $StartupVbs" -ForegroundColor Green
     } else {
         Write-Host "[Startup] No auto-start entry found at: $StartupVbs" -ForegroundColor Gray
@@ -188,32 +209,34 @@ if (-not (Test-Path ".gitignore")) {
 # Keep virtual environment outside root by default so Chrome unpacked extension loading stays instant
 $LocalVenv = Join-Path $PSScriptRoot ".venv"
 $AppDataVenv = Join-Path $env:LOCALAPPDATA "Gemini-Enterprise-Bridge\venv"
-$VenvDir = if (Test-Path (Join-Path $LocalVenv "Scripts\python.exe")) { $LocalVenv } else { $AppDataVenv }
+$VenvDir = if (Test-Path -LiteralPath (Join-Path $LocalVenv "Scripts\python.exe")) { $LocalVenv } else { $AppDataVenv }
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 
-if (-not (Test-Path $VenvPython)) {
+if (-not (Test-Path -LiteralPath $VenvPython)) {
     $HostPython = Resolve-HostPython
     Write-Host "[Setup] Creating isolated Python venv at: $VenvDir ..." -ForegroundColor Yellow
     $ParentDir = Split-Path -Parent $VenvDir
-    if (-not (Test-Path $ParentDir)) {
+    if (-not (Test-Path -LiteralPath $ParentDir)) {
         New-Item -ItemType Directory -Force -Path $ParentDir | Out-Null
     }
     & $HostPython -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 $ReqHashFile = Join-Path $VenvDir ".req.sha256"
 $CurrentHash = (Get-FileHash -Path "requirements.txt" -Algorithm SHA256).Hash
-$InstalledHash = if (Test-Path $ReqHashFile) { (Get-Content $ReqHashFile -Raw).Trim() } else { "" }
+$InstalledHash = if (Test-Path -LiteralPath $ReqHashFile) { ([string](Get-Content -LiteralPath $ReqHashFile -Raw)).Trim() } else { "" }
 
 if ($CurrentHash -ne $InstalledHash) {
     Write-Host "[Setup] Installing/updating Python dependencies (requirements.txt) ..." -ForegroundColor Yellow
-    & $VenvPython -m pip install --upgrade pip --quiet
     & $VenvPython -m pip install -r requirements.txt
-    Set-Content -Path $ReqHashFile -Value $CurrentHash -NoNewline
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Set-Content -LiteralPath $ReqHashFile -Value $CurrentHash -NoNewline
 }
 
 # Always materialize clean `extension\` (with generated PNG icons) and `userscript\`
 & $VenvPython extension_exporter.py
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($EnsureCodexProfile) {
     $BackupDir = Join-Path $PSScriptRoot ".cache\codex-profile-backups\$(Get-Date -Format 'yyyyMMdd-HHmmss')"
@@ -223,11 +246,12 @@ if ($EnsureCodexProfile) {
 
 if ($InstallStartup) {
     $EscapedPs1 = $PSCommandPath.Replace('"', '""')
+    $PortArg = if ($Port -gt 0) { " -Port $Port" } else { "" }
     $VbsLines = @(
         'Set sh = CreateObject("WScript.Shell")',
-        "sh.Run `"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"`"$EscapedPs1`"`" -Background`", 0, False"
+        "sh.Run `"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"`"$EscapedPs1`"`" -Background$PortArg`", 0, False"
     )
-    Set-Content -Path $StartupVbs -Value ($VbsLines -join "`r`n") -Encoding ASCII
+    Set-Content -LiteralPath $StartupVbs -Value ($VbsLines -join "`r`n") -Encoding Unicode
     Write-Host "[Startup] Installed Windows login auto-start: $StartupVbs" -ForegroundColor Green
     if (-not $Background) {
         exit 0
@@ -247,7 +271,7 @@ if ($Test) {
     $NodeCmd = Get-Command node -ErrorAction SilentlyContinue
     if ($NodeCmd) {
         Write-Host "[Test] Running Node.js extension & Shadow DOM suites ..." -ForegroundColor Cyan
-        Get-ChildItem -Path $PSScriptRoot -Filter "test_*.mjs" | Sort-Object Name | ForEach-Object {
+        Get-ChildItem -LiteralPath $PSScriptRoot -Filter "test_*.mjs" | Sort-Object Name | ForEach-Object {
             Write-Host "  -> $($_.Name)" -ForegroundColor Gray
             & $NodeCmd.Source $_.FullName
             if ($LASTEXITCODE -ne 0) {
@@ -266,10 +290,10 @@ if ($Background) {
     }
     $ExistingPid = Get-PortListenerPid -TargetPort $ActivePort
     if ($ExistingPid -gt 0) {
-        Stop-BridgeInstance -TargetPort $ActivePort -ForceStop:$Force
+        throw "Port $ActivePort is occupied. Select another port with -Port."
     }
     $LogsDir = Join-Path (Split-Path -Parent $PSScriptRoot) "logs"
-    if (-not (Test-Path $LogsDir)) {
+    if (-not (Test-Path -LiteralPath $LogsDir)) {
         New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
     }
     $StdOutLog = Join-Path $LogsDir "server.log"
@@ -307,6 +331,8 @@ while ($true) {
     Write-Host "[Server] Running on http://127.0.0.1:${ActivePort} (WebSocket: ws://127.0.0.1:${ActivePort}/ws/browser)" -ForegroundColor Cyan
     & $VenvPython server.py
     $ExitCode = $LASTEXITCODE
+    # Stop-Process uses TerminateProcess(..., -1) on Windows. Do not undo a manual stop.
+    if ($ExitCode -eq -1) { break }
     if ($ExitCode -eq 0 -or $RestartCount -ge $MaxRestarts) {
         if ($ExitCode -ne 0) {
             Write-Host "[Error] server.py exited with code ${ExitCode} after ${MaxRestarts} recovery attempts." -ForegroundColor Red

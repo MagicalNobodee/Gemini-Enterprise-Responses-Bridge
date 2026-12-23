@@ -328,7 +328,8 @@ class PublicTunnelManager:
         if self._state_path is None or not self._state_path.is_file():
             return
         try:
-            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            # Windows PowerShell 5.1 writes a BOM when saving UTF-8 JSON.
+            raw = json.loads(self._state_path.read_text(encoding="utf-8-sig"))
         except Exception as exc:
             logger.warning("读取隧道状态文件失败 (%s): %s", self._state_path, exc)
             return

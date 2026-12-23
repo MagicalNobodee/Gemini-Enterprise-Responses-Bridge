@@ -997,7 +997,8 @@ def test_page_driver_shadow_dom_model_selection_and_new_chat() -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=40,
+        # The full simulated page suite includes several real readiness timers.
+        timeout=120,
         check=False,
     )
     assert proc.returncode == 0, f"DOM test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

@@ -103,7 +103,7 @@ def load_settings(settings_path: Path | None = None) -> dict:
         "default_timeout": 300,
     }
     if path.is_file():
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(loaded, dict):
             defaults.update(loaded)
     if "default_upstream" not in defaults and "original" not in defaults:
@@ -269,7 +269,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"status": "ok"})
         if self.path.split("?", 1)[0] == "/v1/models":
             if MODELS_PATH.is_file():
-                return self.reply(200, json.loads(MODELS_PATH.read_text(encoding="utf-8")))
+                return self.reply(200, json.loads(MODELS_PATH.read_text(encoding="utf-8-sig")))
             return self.reply(404, {"error": f"Model catalog not found: {MODELS_PATH}"})
         self.forward()
 

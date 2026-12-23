@@ -1,7 +1,10 @@
 """Client event semantics and bounded recovery for interrupted large histories."""
 import asyncio
 import json
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 import pytest
 from fastapi.responses import StreamingResponse

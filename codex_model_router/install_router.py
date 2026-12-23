@@ -15,7 +15,11 @@ import plistlib
 import re
 import shutil
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -49,7 +53,7 @@ def infer_default_upstream(
     local_ports = {router_port, bridge_port}
     if settings_file.is_file():
         try:
-            existing = json.loads(settings_file.read_text(encoding="utf-8"))
+            existing = json.loads(settings_file.read_text(encoding="utf-8-sig"))
             orig = str(existing.get("default_upstream") or existing.get("original") or "").strip()
             if orig and not _is_local_loopback_port(orig, local_ports):
                 return orig
@@ -58,7 +62,7 @@ def infer_default_upstream(
     config_file = codex_home / "config.toml"
     if config_file.is_file():
         try:
-            doc = tomllib.loads(config_file.read_text(encoding="utf-8"))
+            doc = tomllib.loads(config_file.read_text(encoding="utf-8-sig"))
             provider_name = doc.get("model_provider")
             providers = doc.get("model_providers") or {}
             if isinstance(provider_name, str) and isinstance(providers.get(provider_name), dict):
@@ -76,7 +80,7 @@ def build_merged_catalog(
     upstream_catalog_path: Path | None = None,
     catalog_models: list[str] | None = None,
 ) -> str:
-    extra_doc = json.loads(update_catalog(repo_catalog_path.read_text(encoding="utf-8")))
+    extra_doc = json.loads(update_catalog(repo_catalog_path.read_text(encoding="utf-8-sig")))
     template_entries = [m for m in extra_doc.get("models", []) if isinstance(m, dict) and m.get("slug")]
     requested_slugs = [s.strip() for s in (catalog_models or []) if s and s.strip()]
     if requested_slugs and template_entries:
@@ -99,7 +103,7 @@ def build_merged_catalog(
     base_doc: dict = {"models": []}
     source_path = upstream_catalog_path if (upstream_catalog_path and upstream_catalog_path.is_file()) else existing_router_catalog
     if source_path and source_path.is_file():
-        loaded = json.loads(source_path.read_text(encoding="utf-8"))
+        loaded = json.loads(source_path.read_text(encoding="utf-8-sig"))
         if isinstance(loaded, dict):
             base_doc = dict(loaded)
 
@@ -188,7 +192,14 @@ def render_windows_startup_cmd(python_executable: Path, router_dir: Path) -> str
     pythonw = py_resolved.with_name("pythonw.exe")
     launcher = pythonw if pythonw.is_file() else py_resolved
     router_py = (router_dir / "router.py").resolve()
-    return f'@echo off\r\nstart "" /B "{launcher}" "{router_py}"\r\n'
+    # cmd.exe expands percent variables even inside quotes. Switch code pages
+    # on a separate ASCII line before cmd parses any non-ASCII paths.
+    launcher_arg = str(launcher).replace("%", "%%")
+    script_arg = str(router_py).replace("%", "%%")
+    return (
+        "@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n"
+        f'start "" /B "{launcher_arg}" "{script_arg}"\r\n'
+    )
 
 
 def _backup_if_exists(target: Path, backup_dir: Path) -> None:
@@ -202,14 +213,19 @@ def _backup_if_exists(target: Path, backup_dir: Path) -> None:
 
 
 def _write_text_safely(target: Path, content: str, backup_dir: Path, mode: int | None = None) -> bool:
-    existing = target.read_text(encoding="utf-8") if target.is_file() else None
+    # The generated .cmd already contains CRLF. Preserve exact bytes on both
+    # read and write to avoid CRCRLF and repeated backups on every install.
+    is_cmd = target.suffix.lower() == ".cmd"
+    existing = None
+    if target.is_file():
+        existing = target.read_bytes().decode("utf-8") if is_cmd else target.read_text(encoding="utf-8")
     if existing == content:
         return False
     _backup_if_exists(target, backup_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".router-setup.tmp")
     try:
-        tmp.write_text(content, encoding="utf-8")
+        tmp.write_text(content, encoding="utf-8", newline="" if is_cmd else None)
         if existing is not None and target.is_file():
             shutil.copymode(target, tmp)
         if mode is not None:
@@ -281,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     config_path = codex_home / "config.toml"
-    existing_config = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
+    existing_config = config_path.read_text(encoding="utf-8-sig") if config_path.is_file() else ""
     updated_config = update_codex_config_for_router(
         existing_config,
         models_json_path=router_dir / "models.json",
@@ -326,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             autostart_target = startup_dir / "CodexModelRouter.cmd"
             cmd_text = render_windows_startup_cmd(Path(sys.executable), router_dir)
-            if not autostart_target.is_file() or autostart_target.read_text(encoding="utf-8") != cmd_text:
+            if not autostart_target.is_file() or autostart_target.read_bytes() != cmd_text.encode("utf-8"):
                 planned.append(str(autostart_target))
                 if args.apply:
                     backup_dir.mkdir(parents=True, exist_ok=True)

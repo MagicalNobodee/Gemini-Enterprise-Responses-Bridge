@@ -43,14 +43,14 @@ def test_client_legacy_and_reload(tmp_path):
     for tid, name in [("host", "本机直连"), ("remote", "客户端 · Trae CN (本机反向隧道)")]:
         ledger.record_request(requested_model="gemini-4-carbon", tenant_id=tid,
                               tenant_name=name, prompt_tokens=10, completion_tokens=2)
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     for day in data["days"].values():
         del day["by_client"]
         for tenant in day["by_tenant"].values():
             del tenant["by_client"]
     for record in data["recent_requests"]:
         del record["client"]
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     loaded = UsageLedger(storage_path=path)
     loaded.record_request(requested_model="gemini-4-carbon", client="codex",
                           prompt_tokens=7, completion_tokens=1)

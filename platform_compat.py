@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Optional, Sequence
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -162,7 +162,8 @@ def sqlite_file_uri(db_path: Path | str, mode: str = "ro") -> str:
     if raw.startswith("\\\\") or raw.startswith("//"):
         norm = raw.lstrip("\\/").replace("\\", "/")
         encoded = quote(norm, safe="/")
-        return f"file://{encoded}?mode={mode}"
+        # SQLite rejects non-local URI authorities. Keep both UNC slashes in the path.
+        return f"file:////{encoded}?mode={mode}"
     resolved = Path(db_path).resolve()
     base_uri = resolved.as_uri()
     sep = "&" if "?" in base_uri else "?"
@@ -253,6 +254,8 @@ def _windows_query_pid(pid: int) -> tuple[bool, str]:
 
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             err = ctypes.get_last_error()
@@ -314,9 +317,7 @@ def is_pid_alive(pid: int, expected_name_substr: str = "") -> bool:
         alive, img = _windows_query_pid(pid)
         if not alive:
             return False
-        if needle and img:
-            return needle in img.lower()
-        return True
+        return not needle or needle in PureWindowsPath(img).name.lower()
 
     try:
         os.kill(pid, 0)

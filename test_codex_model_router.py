@@ -3,12 +3,18 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import plistlib
+import sys
 import threading
-import tomllib
 from unittest.mock import patch
 import urllib.request
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 from codex_model_router import install_router, router
 
@@ -292,6 +298,58 @@ def test_install_router_dry_run_and_apply_preserves_provider_secrets(tmp_path: P
             assert plist_data["ProgramArguments"][1].endswith("router.py")
 
 
+def test_windows_router_startup_preserves_paths_and_exact_crlf(tmp_path: Path):
+    route_dir = tmp_path / "本机 分流 ! %USERNAME% &"
+    route_dir.mkdir()
+    cmd = tmp_path / "startup.cmd"
+    content = install_router.render_windows_startup_cmd(Path(sys.executable), route_dir)
+    assert "%%USERNAME%%" in content
+    assert "DisableDelayedExpansion" in content
+    assert content.index("chcp 65001") < content.index("本机")
+    assert install_router._write_text_safely(cmd, content, tmp_path / "backup")
+    assert cmd.read_bytes() == content.encode("utf-8")
+    assert b"\r\r\n" not in cmd.read_bytes()
+    assert not install_router._write_text_safely(cmd, content, tmp_path / "backup")
+    if os.name == "nt":
+        import subprocess
+        import time
+
+        # Use a harmless marker instead of opening the real router port.
+        (route_dir / "router.py").write_text(
+            "from pathlib import Path\nPath(__file__).with_suffix('.started').touch()\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["cmd.exe", "/d", "/v:on", "/c", cmd.name], cwd=tmp_path,
+                       check=True, timeout=10)
+        marker = route_dir / "router.started"
+        deadline = time.monotonic() + 10
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert marker.exists()
+
+
+def test_router_imports_windows_powershell_utf8_bom(tmp_path: Path, capsys):
+    home = tmp_path / "中文 目录"
+    home.mkdir()
+    config = home / "config.toml"
+    config.write_text(
+        'model_provider = "demo"\n[model_providers.demo]\nbase_url = "https://example.invalid/v1"\n',
+        encoding="utf-8-sig",
+    )
+    source = home / "upstream.json"
+    source.write_text('{"models":[{"slug":"example"}]}', encoding="utf-8-sig")
+    args = ["--codex-home", str(home), "--upstream-models", str(source), "--apply",
+            "--install-autostart", "--autostart-dir", str(tmp_path / "Startup")]
+    assert install_router.main(args) == 0
+    capsys.readouterr()
+    assert install_router.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["changed_files"] == []
+    settings = home / "model-router" / "settings.json"
+    settings.write_bytes(b"\xef\xbb\xbf" + settings.read_bytes())
+    assert router.load_settings(settings)["default_upstream"] == "https://example.invalid/v1"
+    assert install_router.infer_default_upstream(home, None, 18001, 8000) == "https://example.invalid/v1"
+
+
 def test_router_retries_transient_local_bridge_connection_refused():
     import socket
     import time
@@ -357,7 +415,8 @@ def test_router_retries_transient_local_bridge_connection_refused():
             headers={"Content-Type": "application/json"},
         )
         try:
-            urllib.request.urlopen(bad_req, timeout=5)
+            # Windows may take ~2 seconds per refused loopback connection.
+            urllib.request.urlopen(bad_req, timeout=15 if os.name == "nt" else 5)
             raise AssertionError("Expected HTTPError 502")
         except urllib.error.HTTPError as exc:
             assert exc.code == 502

@@ -12,7 +12,11 @@ import re
 import shutil
 import sqlite3
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 from agent_policy import (
     CARBON_CONTEXT_WINDOW, CARBON_AUTO_COMPACT_TOKENS,
@@ -214,7 +218,7 @@ def main():
     if args.ensure_bridge_profile:
         bridge_prof = args.codex_home / 'gemini-bridge.config.toml'
         desired_prof = render_local_bridge_profile(repo_dir, sys.executable, port=args.port)
-        existing_prof = bridge_prof.read_text(encoding='utf-8') if bridge_prof.is_file() else None
+        existing_prof = bridge_prof.read_text(encoding='utf-8-sig') if bridge_prof.is_file() else None
         if existing_prof != desired_prof:
             if args.apply:
                 args.codex_home.mkdir(parents=True, exist_ok=True)
@@ -230,13 +234,13 @@ def main():
     for path, transform in targets:
         if not path.is_file():
             continue
-        original = path.read_text(encoding='utf-8')
+        original = path.read_text(encoding='utf-8-sig')
         updated = transform(original)
         if original == updated:
             continue
         if args.apply:
             # Re-read before replacing so a concurrent configuration edit is never overwritten.
-            if path.read_text(encoding='utf-8') != original:
+            if path.read_text(encoding='utf-8-sig') != original:
                 raise RuntimeError(f'File changed during configuration update: {path}')
             backup = args.backup_dir / _safe_backup_relpath(path)
             backup.parent.mkdir(parents=True, exist_ok=True)

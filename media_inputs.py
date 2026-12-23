@@ -10,6 +10,7 @@ import html
 import io
 import json
 import mimetypes
+import os
 from pathlib import Path
 import re
 import shutil
@@ -551,12 +552,13 @@ def _convert_image_to_png_if_needed(mime: str, raw: bytes, filename: str) -> Tup
             if ps_bin:
                 ps_cmd = (
                     "Add-Type -AssemblyName System.Drawing; "
-                    "$img = [System.Drawing.Image]::FromFile($args[0]); "
-                    "try { $img.Save($args[1], [System.Drawing.Imaging.ImageFormat]::Png) } "
+                    "$img = [System.Drawing.Image]::FromFile($env:GEB_MEDIA_SOURCE); "
+                    "try { $img.Save($env:GEB_MEDIA_TARGET, [System.Drawing.Imaging.ImageFormat]::Png) } "
                     "finally { $img.Dispose() }"
                 )
                 proc = subprocess.run(
-                    [ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_cmd, str(src_p), str(dst_p)],
+                    [ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                    env={**os.environ, "GEB_MEDIA_SOURCE": str(src_p), "GEB_MEDIA_TARGET": str(dst_p)},
                     capture_output=True,
                     timeout=25,
                     **subprocess_hidden_kwargs(),
@@ -591,9 +593,9 @@ def _windows_mediatranscoder_convert(src_p: Path, dst_p: Path, *, audio_only: bo
         "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
         "function AwaitOp($op, [Type]$t) { $m = $asTaskGeneric.MakeGenericMethod($t); $tk = $m.Invoke($null, @($op)); $tk.Wait(); return $tk.Result }; "
         "$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncActionWithProgress`1' })[0]; "
-        "$src = AwaitOp ([Windows.Storage.StorageFile]::GetFileFromPathAsync($args[0])) ([Windows.Storage.StorageFile]); "
-        "$folder = AwaitOp ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($args[1])) ([Windows.Storage.StorageFolder]); "
-        "$dst = AwaitOp ($folder.CreateFileAsync($args[2], [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile]); "
+        "$src = AwaitOp ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:GEB_MEDIA_SOURCE)) ([Windows.Storage.StorageFile]); "
+        "$folder = AwaitOp ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($env:GEB_MEDIA_DIR)) ([Windows.Storage.StorageFolder]); "
+        "$dst = AwaitOp ($folder.CreateFileAsync($env:GEB_MEDIA_NAME, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile]); "
         f"$prof = {profile_expr}; "
         "$tc = New-Object Windows.Media.Transcoding.MediaTranscoder; "
         "$prep = AwaitOp ($tc.PrepareFileTranscodeAsync($src, $dst, $prof)) ([Windows.Media.Transcoding.PrepareTranscodeResult]); "
@@ -603,7 +605,9 @@ def _windows_mediatranscoder_convert(src_p: Path, dst_p: Path, *, audio_only: bo
     )
     try:
         proc = subprocess.run(
-            [ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_script, str(src_p), str(dst_p.parent), dst_p.name],
+            [ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            env={**os.environ, "GEB_MEDIA_SOURCE": str(src_p), "GEB_MEDIA_DIR": str(dst_p.parent),
+                 "GEB_MEDIA_NAME": dst_p.name},
             capture_output=True,
             timeout=timeout,
             **subprocess_hidden_kwargs(),

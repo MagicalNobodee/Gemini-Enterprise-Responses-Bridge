@@ -128,7 +128,10 @@ def test_verified_followup_recovers_same_url_after_failed_open_empty_page_and_tw
             assert app.state.context_builder._archive.get_by_explicit_session_id('thread-A').session_url == url
 
 
-def test_evicting_stale_seat_preserves_newer_thread_archive(tmp_path: Path):
+def test_evicting_stale_seat_preserves_newer_thread_archive(tmp_path: Path, monkeypatch):
+    # Older Windows Python versions can return the same timestamp for both turns.
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
     builder = ConversationContextBuilder(archive_path=tmp_path / 'sessions.sqlite3')
     base = 'https://vertexaisearch.cloud.google.com/u/0/app/cid1/r/session/'
     try:

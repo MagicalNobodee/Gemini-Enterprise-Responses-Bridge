@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import math
 import re
 import sqlite3
 import time
@@ -717,6 +718,7 @@ class ConversationContextBuilder:
         self._session_tools_fp: Dict[str, str] = {}
         self._session_system_fp: Dict[str, str] = {}
         self._session_metrics: Dict[str, Dict[str, Any]] = {}
+        self._last_turn_at = 0.0
         self._session_titles: Dict[str, str] = {}
         self._session_urls: Dict[str, str] = {}
         self._session_explicit_ids: Dict[str, str] = {}
@@ -1203,7 +1205,8 @@ class ConversationContextBuilder:
         restored_meta = dict(record.metrics) if record.metrics else {}
         restored_meta["slot_key"] = session_key
         if record.updated_at:
-            restored_meta["updated_at"] = max(int(restored_meta.get("updated_at") or 0), int(record.updated_at))
+            restored_meta["updated_at"] = max(float(restored_meta.get("updated_at") or 0), record.updated_at)
+            self._last_turn_at = max(self._last_turn_at, restored_meta["updated_at"])
         inline_cnt, inline_fp = _extract_compaction_summary_info(record.turns)
         restored_cmp = max(int(restored_meta.get("compaction_count") or 0), inline_cnt)
         restored_fp = str(restored_meta.get("compaction_fp") or inline_fp or "")
@@ -1913,6 +1916,9 @@ class ConversationContextBuilder:
             self._session_compactions.pop(cmp_track_key, None)
         else:
             compaction_count = prev_cmp_cnt
+        # Keep completion order even on clocks with coarse resolution. An eviction
+        # reuses this timestamp and must never supersede a newer turn.
+        self._last_turn_at = max(time.time(), math.nextafter(self._last_turn_at, math.inf))
         self._session_metrics[session_key] = {
             "slot_key": session_key,
             "tab_id": None,
@@ -1935,7 +1941,7 @@ class ConversationContextBuilder:
             "last_delta_tokens": max(0, int(web_prompt_tokens or 0)),
             "last_completion_tokens": comp_tokens,
             "last_strategy": last_strategy or "smart_single_turn",
-            "updated_at": time.time(),
+            "updated_at": self._last_turn_at,
         }
         if not is_compaction:
             self.flush_slot_to_archive(session_key)

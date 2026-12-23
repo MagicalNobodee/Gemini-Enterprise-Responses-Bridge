@@ -58,7 +58,8 @@ def _format_local_file_markdown_link(raw: str) -> str | None:
     norm_base = base_path.replace('\\', '/')
     is_app_bundle = norm_base.lower().endswith('.app')
     exists = False
-    if (os.name == 'nt') == (is_win_drive or is_win_unc):
+    # Rendering a model reply must never initiate a network share lookup.
+    if not is_win_unc and (os.name == 'nt') == is_win_drive:
         try:
             exists = os.path.exists(base_path)
         except OSError:

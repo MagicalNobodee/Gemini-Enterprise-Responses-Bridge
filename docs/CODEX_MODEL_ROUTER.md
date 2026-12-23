@@ -26,6 +26,24 @@ flowchart LR
 
 确保本仓库虚拟环境已准备就绪后，在仓库根目录运行安装脚本：
 
+Windows 用户可在 PowerShell 中运行以下命令。第一步只准备依赖和扩展，不启动服务。预览时请确认原供应商地址正确，再执行最后一行。如果无法自动识别地址，请在预览和写入时都加上 `--default-upstream "原供应商地址"`。
+
+```powershell
+.\start.bat -ExportOnly
+if ($LASTEXITCODE -ne 0) { throw "Bridge setup failed" }
+$python = "$env:LOCALAPPDATA\Gemini-Enterprise-Bridge\venv\Scripts\python.exe"
+if (Test-Path .\.venv\Scripts\python.exe) { $python = ".\.venv\Scripts\python.exe" }
+& $python .\codex_model_router\install_router.py --route-models "gemini-*" --install-autostart
+```
+
+确认预览后，在同一个 PowerShell 窗口中写入配置：
+
+```powershell
+& $python .\codex_model_router\install_router.py --route-models "gemini-*" --install-autostart --apply
+```
+
+以下两步为 Bash 示例，Windows 用户可直接查看后面的启动和验证说明。
+
 ### 第一步：预览将要写入的配置（Dry-Run，不改任何文件）
 
 ```bash
@@ -58,7 +76,7 @@ flowchart LR
      launchctl unload ~/Library/LaunchAgents/local.codex-model-router.plist 2>/dev/null || true
      launchctl load ~/Library/LaunchAgents/local.codex-model-router.plist
      ```
-   - **Windows 10 / 11**：在系统启动目录生成无黑框后台启动脚本 `CodexModelRouter.cmd`（也可随时手动运行 `python ~/.codex/model-router/router.py`）。
+   - **Windows 10 / 11**：下次登录时自动运行。立即启动可按 Win + R，输入 `shell:startup`，双击 `CodexModelRouter.cmd`。网关需单独启动。
 
 ### 第三步：验证健康状态并重启 Codex
 

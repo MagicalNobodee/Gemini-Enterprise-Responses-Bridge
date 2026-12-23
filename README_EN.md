@@ -158,13 +158,15 @@ cd Gemini-Enterprise-Responses-Bridge
 
 **Windows (CMD / PowerShell)**
 
-Double-click `start.bat`, or manage background execution in PowerShell:
+Double-click `start.bat` for foreground execution with up to three retries on failure. To run in the background, use CMD or PowerShell:
 
 ```powershell
-.\start.ps1 -Action start
-.\start.ps1 -Action status
-.\start.ps1 -Action stop
+.\start.bat -Action start
+.\start.bat -Action status
+.\stop.bat
 ```
+
+For a custom port, append `-Port 8100` to each command. Stop waits for you to retry when requests are active or queued. After updating, restart to refresh dependencies and extension files, then reload the extension in your browser. The optional `gateway_restart_daemon.py` is macOS-only.
 
 Default local endpoints:
 - **Management Console**: `http://127.0.0.1:8000/`

@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -1110,6 +1111,7 @@ def create_app(
         await hub.push_working_tabs_if_changed(working_tab_ids)
         return {
             "status": "ok",
+            "server_pid": os.getpid(),
             "backend_mode": cfg.backend_mode,
             "context_mode": cfg.context_mode,
             "default_model": cfg.default_model,

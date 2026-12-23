@@ -2,7 +2,10 @@
 import copy
 import json
 import os
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 from agent_policy import (
     CARBON_CONTEXT_WINDOW, CARBON_AUTO_COMPACT_TOKENS,

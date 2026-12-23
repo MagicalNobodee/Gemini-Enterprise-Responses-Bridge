@@ -99,6 +99,26 @@ def _make_mp4_bytes(tmp_path: Path) -> bytes:
     return ftyp + moov + mdat
 
 
+def test_powershell_media_paths_are_data(tmp_path, monkeypatch):
+    import media_inputs as media
+    monkeypatch.setattr(media, "IS_WINDOWS", True)
+    monkeypatch.setattr(media.shutil, "which", lambda name: "powershell.exe")
+    src = tmp_path / "音频 & test's.wav"
+    dst = tmp_path / "转换结果.m4a"
+
+    def run(cmd, **kwargs):
+        assert cmd[-2] == "-Command" and "$args[" not in cmd[-1]
+        assert str(src) not in cmd[-1]
+        env = kwargs["env"]
+        assert env["GEB_MEDIA_SOURCE"] == str(src)
+        assert Path(env["GEB_MEDIA_DIR"]) / env["GEB_MEDIA_NAME"] == dst
+        dst.write_bytes(b"test")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(media.subprocess, "run", run)
+    assert media._windows_mediatranscoder_convert(src, dst, audio_only=True)
+
+
 def test_format_validation_and_web_normalization(tmp_path: Path) -> None:
     # BMP normalizes to image/png on every platform (Pillow / sips / stdlib fallback)
     bmp_src = tmp_path / "src.bmp"

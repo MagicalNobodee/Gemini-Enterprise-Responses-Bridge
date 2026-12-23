@@ -22,7 +22,7 @@ git pull --ff-only
 
 重新打开或刷新本机控制台，点击“安全自检”。如果提示地址已更新，将页面上的新接口地址复制到外部软件。
 
-如果原来使用下载 ZIP 的方式安装，可下载更新后的项目，替换 `tunnel_manager.py`、`server.py`、`dashboard_html.py`、`public_status.py` 四个文件，然后停止并重新启动服务。
+如果原来使用 ZIP 安装，请先停止服务，将新版完整解压到新目录，保留原目录作为备份。按需复制原目录的 `.env`、`.cache`（会话、用量和分发设置）和 `generated` 数据，运行新目录的 `start.bat`，并在浏览器中加载新目录的 `extension`。使用登录自启动的用户还需在新目录运行 `.\start.bat -InstallStartup` 更新路径。
 
 ## 已完成验证
 
