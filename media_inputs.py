@@ -1407,6 +1407,149 @@ def reference_historical_images(prompt: str, markers: set[str]) -> str:
     )
 
 
+def _extract_resolved_part(
+    part: Dict[str, Any],
+    *,
+    file_store: Optional[FileStore] = None,
+    image_output_dir: Optional[Path] = None,
+    tenant_id: str = "host",
+    audio_seq_hint: int = 1,
+) -> Optional[Dict[str, Any]]:
+    kind = str(part.get("type") or "").lower()
+    if kind not in MULTIMODAL_PART_KINDS:
+        return None
+
+    expected_cat: Optional[str] = None
+    raw_val: Optional[str] = None
+    fid: Optional[str] = None
+    fname: Optional[str] = None
+    decl_mime: Optional[str] = None
+
+    if kind in {"image_url", "input_image", "image"}:
+        expected_cat = "image"
+        if kind == "image" and isinstance(part.get("source"), dict):
+            src = part["source"]
+            fid = src.get("file_id")
+            raw_val = src.get("url") or src.get("data")
+            decl_mime = src.get("media_type")
+        else:
+            val = part.get("image_url")
+            if isinstance(val, dict):
+                raw_val = val.get("url")
+                fid = val.get("file_id") or part.get("file_id")
+            else:
+                raw_val = val if isinstance(val, str) else None
+                fid = part.get("file_id")
+        pre_marker = extract_part_marker(part) or ""
+
+    elif kind in {"file", "input_file", "document"}:
+        expected_cat = None
+        if kind == "document" and isinstance(part.get("source"), dict):
+            src = part["source"]
+            fid = src.get("file_id")
+            raw_val = src.get("data") or src.get("url")
+            decl_mime = src.get("media_type")
+            fname = part.get("title") or part.get("filename")
+        else:
+            inner = part.get("file") if isinstance(part.get("file"), dict) else part
+            fid = inner.get("file_id") or part.get("file_id")
+            raw_val = inner.get("file_data") or inner.get("file_url") or inner.get("data") or inner.get("url")
+            fname = inner.get("filename") or part.get("filename")
+            decl_mime = inner.get("mime_type") or part.get("mime_type")
+        pre_marker = extract_part_marker(part) or ""
+
+    elif kind in {"input_audio", "audio_url", "audio"}:
+        expected_cat = "audio"
+        inner = part.get("input_audio") if isinstance(part.get("input_audio"), dict) else (
+            part.get("audio_url") if isinstance(part.get("audio_url"), dict) else part
+        )
+        fid = inner.get("file_id") or part.get("file_id")
+        raw_val = inner.get("url") or inner.get("audio_url") or inner.get("data")
+        fmt = str(inner.get("format") or part.get("format") or "").lower().lstrip(".")
+        if fmt in EXT_TO_MIME:
+            decl_mime = EXT_TO_MIME[fmt]
+        fname = inner.get("filename") or (f"audio-{audio_seq_hint}.{fmt}" if fmt else None)
+        pre_marker = extract_part_marker(part) or ""
+
+    else:
+        expected_cat = "video"
+        inner = part.get("video_url") if isinstance(part.get("video_url"), dict) else part
+        fid = inner.get("file_id") or part.get("file_id")
+        raw_val = inner.get("url") or inner.get("video_url") or inner.get("file_data") or inner.get("data")
+        fname = inner.get("filename") or part.get("filename")
+        decl_mime = inner.get("mime_type") or part.get("mime_type")
+        pre_marker = extract_part_marker(part) or ""
+
+    mime, cat, norm_raw, safe_name, token = _resolve_reference_or_bytes(
+        raw_value=raw_val,
+        file_id=fid,
+        filename=fname,
+        declared_mime=decl_mime,
+        expected_category=expected_cat,
+        file_store=file_store,
+        image_output_dir=image_output_dir,
+        tenant_id=tenant_id,
+    )
+    marker = pre_marker or attachment_marker(cat, token, safe_name, mime)
+    return {
+        "marker": marker,
+        "pre_marker": pre_marker,
+        "mime": mime,
+        "cat": cat,
+        "norm_raw": norm_raw,
+        "safe_name": safe_name,
+        "fname": fname,
+        "fid": fid,
+        "expected_cat": expected_cat,
+    }
+
+
+def _finalize_attachment_entries(
+    resolved_items: Sequence[Dict[str, Any]],
+    *,
+    file_store: Optional[FileStore] = None,
+    callback_base_url: str = "",
+    tenant_id: str = "host",
+) -> List[Dict[str, Any]]:
+    attachments: List[Dict[str, Any]] = []
+    used_names: set[str] = set()
+    seq = 1
+    for item in resolved_items:
+        mime = item["mime"]
+        cat = item["cat"]
+        norm_raw = item["norm_raw"]
+        safe_name = str(item["safe_name"] or "attachment.bin")
+        _, ext = SUPPORTED_MIME_SPECS.get(mime, (cat, "bin"))
+        if (not item.get("fname") and not item.get("fid") and safe_name.startswith("bridge-")) or safe_name in used_names:
+            while f"bridge-{seq}.{ext}" in used_names:
+                seq += 1
+            safe_name = f"bridge-{seq}.{ext}"
+            seq += 1
+        used_names.add(safe_name)
+
+        entry: Dict[str, Any] = {
+            "id": item["marker"],
+            "name": safe_name,
+            "mime_type": mime,
+            "category": cat,
+            "size_bytes": len(norm_raw),
+        }
+        if len(norm_raw) <= INLINE_DATA_URL_MAX_BYTES or file_store is None or not callback_base_url:
+            entry["data_url"] = f"data:{mime};base64," + base64.b64encode(norm_raw).decode("ascii")
+        else:
+            saved = file_store.save(
+                norm_raw,
+                filename=safe_name,
+                declared_mime=mime,
+                purpose="bridge_staging",
+                tenant_id=tenant_id,
+            )
+            entry["file_id"] = saved["id"]
+            entry["fetch_url"] = f"{callback_base_url.rstrip('/')}/api/bridge/attachments/{saved['id']}"
+        attachments.append(entry)
+    return attachments
+
+
 def collect_attachments(
     messages: Sequence[ChatMessage],
     file_store: Optional[FileStore] = None,
@@ -1417,6 +1560,7 @@ def collect_attachments(
     pending_only: bool = False,
     compaction: bool = False,
     tenant_id: str = "host",
+    skipped_markers_out: Optional[set[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Extract, validate, and prepare all multimodal attachments referenced in `messages`."""
     attachments: List[Dict[str, Any]] = []
@@ -1427,6 +1571,121 @@ def collect_attachments(
         if compaction
         else max((i for i, message in enumerate(messages) if message.role == "assistant"), default=-1)
     )
+
+    if pending_only and not compaction:
+        last_idx = len(messages) - 1
+        strict_idx = last_idx if (last_idx > cutoff and messages[last_idx].role == "user") else -1
+        strict_items: List[Dict[str, Any]] = []
+        if strict_idx >= 0 and isinstance(messages[strict_idx].content, list):
+            for part in messages[strict_idx].content:
+                if not isinstance(part, dict):
+                    continue
+                resolved = _extract_resolved_part(
+                    part,
+                    file_store=file_store,
+                    image_output_dir=image_output_dir,
+                    tenant_id=tenant_id,
+                    audio_seq_hint=len(strict_items) + 1,
+                )
+                if resolved is None:
+                    continue
+                marker = resolved["marker"]
+                if marker in seen_markers:
+                    continue
+                seen_markers.add(marker)
+                if resolved["pre_marker"]:
+                    seen_markers.add(resolved["pre_marker"])
+                total_bytes += len(resolved["norm_raw"])
+                if len(strict_items) >= MAX_ATTACHMENTS_PER_REQUEST or total_bytes > MAX_TOTAL_ATTACHMENT_BYTES:
+                    err_code = "invalid_image" if resolved["expected_cat"] == "image" else "invalid_attachment"
+                    raise InvalidAttachmentError(
+                        f"一次请求最多上传 {MAX_ATTACHMENTS_PER_REQUEST} 个附件，合计不得超过 {MAX_TOTAL_ATTACHMENT_BYTES // (1024 * 1024)} MB。",
+                        error_code=err_code,
+                    )
+                strict_items.append(resolved)
+
+        non_strict_parts: List[Dict[str, Any]] = []
+        for index in range(cutoff + 1, len(messages)):
+            if index == strict_idx:
+                continue
+            content = messages[index].content
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if isinstance(part, dict) and str(part.get("type") or "").lower() in MULTIMODAL_PART_KINDS:
+                    non_strict_parts.append(part)
+
+        remaining_slots = max(0, MAX_ATTACHMENTS_PER_REQUEST - len(strict_items))
+        skipped_markers: set[str] = set()
+        kept_by_marker: Dict[str, Dict[str, Any]] = {}
+        part_markers: List[str] = [extract_part_marker(part) or "" for part in non_strict_parts]
+
+        for part, pre_marker in reversed(list(zip(non_strict_parts, part_markers))):
+            if pre_marker and pre_marker in seen_markers:
+                continue
+            if remaining_slots <= 0:
+                if pre_marker:
+                    skipped_markers.add(pre_marker)
+                continue
+            try:
+                resolved = _extract_resolved_part(
+                    part,
+                    file_store=file_store,
+                    image_output_dir=image_output_dir,
+                    tenant_id=tenant_id,
+                    audio_seq_hint=len(strict_items) + len(kept_by_marker) + 1,
+                )
+            except (InvalidAttachmentError, ValueError):
+                if pre_marker:
+                    skipped_markers.add(pre_marker)
+                continue
+            if resolved is None:
+                continue
+            marker = resolved["marker"]
+            if marker in seen_markers:
+                continue
+            part_bytes = len(resolved["norm_raw"])
+            if total_bytes + part_bytes > MAX_TOTAL_ATTACHMENT_BYTES:
+                skipped_markers.add(marker)
+                if pre_marker:
+                    skipped_markers.add(pre_marker)
+                continue
+            seen_markers.add(marker)
+            if pre_marker:
+                seen_markers.add(pre_marker)
+            total_bytes += part_bytes
+            remaining_slots -= 1
+            kept_by_marker[marker] = resolved
+            if pre_marker and pre_marker != marker:
+                kept_by_marker[pre_marker] = resolved
+
+        ordered_non_strict: List[Dict[str, Any]] = []
+        emitted_markers: set[str] = set()
+        for pre_marker in part_markers:
+            resolved = kept_by_marker.get(pre_marker)
+            if resolved is None:
+                continue
+            canonical_marker = resolved["marker"]
+            if canonical_marker in emitted_markers:
+                continue
+            emitted_markers.add(canonical_marker)
+            ordered_non_strict.append(resolved)
+        for resolved in reversed(list(kept_by_marker.values())):
+            canonical_marker = resolved["marker"]
+            if canonical_marker not in emitted_markers:
+                emitted_markers.add(canonical_marker)
+                ordered_non_strict.append(resolved)
+
+        skipped_markers -= seen_markers
+        if skipped_markers_out is not None:
+            skipped_markers_out.update(skipped_markers)
+
+        return _finalize_attachment_entries(
+            ordered_non_strict + strict_items,
+            file_store=file_store,
+            callback_base_url=callback_base_url,
+            tenant_id=tenant_id,
+        )
 
     for index, message in enumerate(messages):
         if not isinstance(message.content, list):

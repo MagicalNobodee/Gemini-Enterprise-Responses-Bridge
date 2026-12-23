@@ -27,20 +27,20 @@
         "https://vertexaisearch.cloud.google.com/*"
       ],
       "js": [
-        "page-driver.js"
+        "content-bridge.js"
       ],
       "run_at": "document_start",
-      "world": "MAIN"
+      "world": "ISOLATED"
     },
     {
       "matches": [
         "https://vertexaisearch.cloud.google.com/*"
       ],
       "js": [
-        "content-bridge.js"
+        "page-driver.js"
       ],
       "run_at": "document_start",
-      "world": "ISOLATED"
+      "world": "MAIN"
     }
   ]
 }

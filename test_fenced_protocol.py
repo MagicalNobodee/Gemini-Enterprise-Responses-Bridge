@@ -117,6 +117,23 @@ def test_native_responses_patch_and_followup_use_new_format(stream):
         assert '[TOOL_CALL]' not in commands[-1]['prompt']
 
 
+@pytest.mark.parametrize('stream', [False, True])
+def test_inline_json_tool_fence_in_codex_response(stream):
+    preamble = '我会检查 `dashboard_html.py` 中的按钮。'
+    args = {'cmd': "rg -n 'currency-switch' dashboard_html.py"}
+    fenced = '```codex_tool_call' + json.dumps({'name': 'exec_command', 'arguments': args}) + '\n```'
+    with browser([preamble + '\n\n' + fenced]) as (client, _):
+        result = client.post('/v1/responses', json={
+            'tools': [{'type': 'function', 'name': 'exec_command', 'parameters': {'type': 'object'}}],
+            'input': '检查界面', 'stream': stream,
+        })
+        response = packets(result.text)[-1]['response'] if stream else result.json()
+        message, call = response['output']
+        assert message['phase'] == 'commentary' and message['content'][0]['text'].strip() == preamble
+        assert call['type'] == 'function_call' and call['name'] == 'exec_command'
+        assert json.loads(call['arguments']) == args
+
+
 def test_ordinary_chat_history_and_tool_choice_none_stay_ordinary():
     text='普通聊天、图片说明与正文不需要重新编码。'
     assert wire_history_entry('assistant',text)==text
@@ -126,6 +143,49 @@ def test_ordinary_chat_history_and_tool_choice_none_stay_ordinary():
     for c in example:out.extend(processor.feed(c))
     tail,parsed=processor.finalize()
     assert ''.join(out+tail)==example and not parsed.tool_calls
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_recheck_after_edit_requires_a_real_action_only_on_first_step(stream):
+    from test_coding_images import image
+    request = {'role': 'user', 'content': [
+        {'type': 'input_text', 'text': '# Files mentioned by the user:\n\n## screenshot.png\n\n## My request:\n你做的不是很好，自己看'},
+        {'type': 'input_text', 'text': '<image name=[Image #1] path="/tmp/test.png">'},
+        image(), {'type': 'input_text', 'text': '</image>'},
+    ]}
+    history = [{'role': 'user', 'content': '修复显示问题'},
+               {'type': 'function_call', 'name': 'functions.apply_patch', 'call_id': 'c1', 'arguments': '{}'},
+               {'type': 'function_call_output', 'call_id': 'c1', 'output': 'Success.'},
+               {'role': 'assistant', 'content': '已修改。'}, request]
+    with browser(['请自行替换下面的代码。', framed({'cmd': 'ls'}, 'functions.exec_command'), '已核查。'], max_auto_retries=1) as (client, commands):
+        r = client.post('/v1/responses', json={'input': history, 'tools': RTOOLS, 'stream': stream})
+        response = packets(r.text)[-1]['response'] if stream else r.json()
+        assert response['status'] == 'completed' and '自行替换' not in r.text
+        call, = response['output']
+        assert call['name'] == 'functions.exec_command'
+        follow = client.post('/v1/responses', json={'previous_response_id': response['id'], 'tools': RTOOLS,
+            'input': [{'type': 'function_call_output', 'call_id': call['call_id'], 'output': 'ok'}]})
+        assert follow.json()['output'][0]['phase'] == 'final_answer'
+        assert len(commands) == 3
+
+
+def test_workspace_recheck_matches_only_direct_requests_after_our_edit():
+    from agent_policy import needs_workspace_recheck
+    history = [ChatMessage(role='user', content='Fix the dashboard.'), ChatMessage(role='assistant', tool_calls=[
+        {'type': 'function', 'function': {'name': 'functions.apply_patch', 'arguments': '{}'}}])]
+    def request(text):
+        return [*history, ChatMessage(role='user', content=text)]
+    for text in ('自己检查一下。', 'Please recheck your work.'):
+        assert needs_workspace_recheck(request(text), TOOLS)
+    for text in ('自己看截图，不要改，解释就好', 'Only look at the screenshot and tell me why.',
+                 'Translate: check your work again.', '他说“你做的不是很好，自己看”是什么意思？'):
+        assert not needs_workspace_recheck(request(text), TOOLS)
+    direct = request('你做的不是很好，自己看')
+    assert not needs_workspace_recheck(direct[-1:], TOOLS)
+    assert not needs_workspace_recheck(direct, [])
+    assert not needs_workspace_recheck(direct, TOOLS[1:])
+    assert not needs_workspace_recheck([ChatMessage(role='user', content='Side conversation boundary.\nRead only.'), *direct], TOOLS)
+    assert not needs_workspace_recheck([*direct, ChatMessage(role='tool', content='ok')], TOOLS)
 
 
 @pytest.mark.parametrize('prefix',['[[section:查看图片与测试文件]]','[[section:one]][[section:two]]'])

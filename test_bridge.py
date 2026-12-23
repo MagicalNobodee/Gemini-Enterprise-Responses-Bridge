@@ -119,6 +119,7 @@ def test_png_icon_generation_and_bundle_export(tmp_path: Path) -> None:
 def _make_test_settings(**overrides: Any) -> BridgeSettings:
     defaults: Dict[str, Any] = {
         "auto_export_extension": False,
+        "max_auto_retries": 0,
         "request_timeout_seconds": 10.0,
         "queue_timeout_seconds": 10.0,
     }
@@ -141,6 +142,12 @@ def test_health_models_and_503_when_disconnected() -> None:
             "gemini-4-argon",
             "gemini-3.1-pro",
             "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash",
+            "gemini-2.5-pro",
+            "gemini-4-helium",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
         ]
 
         resp = client.post(
@@ -405,8 +412,12 @@ def test_model_alias_resolution_and_models_endpoint() -> None:
         "gemini-4-carbon-newchat",
     ):
         assert resolve_target_web_model(alias) == "4-carbon"
-    for alias in ("3.8flash", "3.8-flash", "gemini-3.8-flash", "gemini-3.8-flash-newchat"):
-        assert resolve_target_web_model(alias) == "3.8-flash"
+    for name in ("helium", "neon", "hydrogen"):
+        for alias in (name, f"gemini-{name}", f"Gemini {name.title()}", f"4-{name}", f"gemini-4-{name}-newchat"):
+            assert resolve_target_web_model(alias) == name
+    for v in ("3.8", "3.7", "3.5"):
+        for alias in (v, f"{v}flash", f"{v}-flash", f"Gemini {v} Flash", f"gemini-{v}-flash-newchat"):
+            assert resolve_target_web_model(alias) == f"{v}-flash"
     assert resolve_target_web_model("2.5pro") == "2.5-pro"
     assert resolve_target_web_model("2.5flash") == "2.5-flash"
     assert resolve_target_web_model("gemini-web:Gemini 4.5 Ultra") == "Gemini 4.5 Ultra"
@@ -428,6 +439,12 @@ def test_model_alias_resolution_and_models_endpoint() -> None:
             "gemini-4-argon",
             "gemini-3.1-pro",
             "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash",
+            "gemini-2.5-pro",
+            "gemini-4-helium",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
         ]
         assert "gemini-enterprise-web" not in listed_ids
 
@@ -446,7 +463,7 @@ def test_model_alias_resolution_and_models_endpoint() -> None:
 
             def model_worker() -> None:
                 ready.set()
-                for _ in range(4):
+                for _ in listed_ids:
                     cmd = ws.receive_json()
                     dispatched_commands.append(cmd)
                     ws.send_json(
@@ -462,7 +479,7 @@ def test_model_alias_resolution_and_models_endpoint() -> None:
             t.start()
             ready.wait(timeout=3.0)
 
-            for req_model in ("3.1pro", "gemini-4-argon", "gemini-4-carbon", "3.8flash-newchat"):
+            for req_model in ("3.1pro", "gemini-4-argon", "gemini-4-carbon", *listed_ids[4:], "3.8flash-newchat"):
                 r = client.post(
                     "/v1/chat/completions",
                     json={"model": req_model, "messages": [{"role": "user", "content": "Ping"}]},
@@ -473,9 +490,12 @@ def test_model_alias_resolution_and_models_endpoint() -> None:
             status_data = client.get("/api/status").json()
             assert status_data["hub"]["active_client"]["active_model"] == "3.8-flash"
 
-    assert [c["target_model"] for c in dispatched_commands] == ["3.1-pro", "4-argon", "4-carbon", "3.8-flash"]
+    assert [c["target_model"] for c in dispatched_commands] == [
+        "3.1-pro", "4-argon", "4-carbon", "3.7-flash", "3.5-flash", "2.5-pro",
+        "helium", "neon", "hydrogen", "3.8-flash"
+    ]
     # With auto_reset_new_chat=True by default, each brand-new single-turn local conversation starts a clean web session
-    assert [c["reset_chat"] for c in dispatched_commands] == [True, True, True, True]
+    assert all(c["reset_chat"] is True for c in dispatched_commands)
 
 
 def test_local_session_switch_creates_new_web_session_automatically() -> None:
@@ -1482,6 +1502,12 @@ def test_gemini_4_carbon_deduplicated_and_context_window_metadata() -> None:
         "gemini-4-argon",
         "gemini-3.1-pro",
         "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.5-flash",
+        "gemini-2.5-pro",
+        "gemini-4-helium",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
     ]
     assert len(ids) == len(set(ids)), "AVAILABLE_MODELS must not contain duplicate model IDs"
 

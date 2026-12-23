@@ -20,7 +20,7 @@ from server import create_app
 def browser(replies, **settings):
     with tempfile.TemporaryDirectory() as _tmp:
         defaults = dict(auto_export_extension=False, auto_spawn_tabs=False,
-                        auto_reset_new_chat=False, generated_dir=_tmp,
+                        auto_reset_new_chat=False, max_auto_retries=0, generated_dir=_tmp,
                         response_store_dir=str(Path(_tmp) / "store"))
         defaults.update(settings)
         app = create_app(BridgeSettings(**defaults))
@@ -90,6 +90,7 @@ def test_custom_patch_namespace_and_tool_result():
         events = packets(client.post('/v1/responses', json={'input': 'write a note', 'tools': tools, 'stream': True}).text)
         call = events[-1]['response']['output'][0]
         assert call['type'] == 'custom_tool_call'
+        assert call['id'].startswith('ctc_')
         assert call['namespace'] == 'functions'
         assert call['name'] == 'apply_patch' and call['input'] == patch
         assert any(e['type'] == 'response.custom_tool_call_input.done' and e['input'] == patch for e in events)
@@ -108,6 +109,7 @@ def test_parallel_function_calls_keep_ids_and_arguments():
         output = events[-1]['response']['output']
         assert [json.loads(x['arguments'])['path'] for x in output] == ['a', 'b']
         assert len({x['call_id'] for x in output}) == 2
+        assert all(x['id'].startswith('fc_') for x in output)
         assert len([e for e in events if e['type'] == 'response.function_call_arguments.done']) == 2
 
 
@@ -278,6 +280,114 @@ def test_token_count_and_malformed_requests_are_explicit():
             {'input': 'x', 'tools': [{'type': 'function', 'name': 'bad', 'parameters': 1}]},
             {'input': 'x', 'tool_choice': 'invalid'},
             {'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 7}]}]},
+            {'input': [{'type': 'agent_message', 'content': [{'type': 'encrypted_content', 'encrypted_content': 7}]}]},
         ]:
             bad = client.post('/v1/responses', json=payload)
             assert bad.status_code == 400 and bad.json()['error']['type'] == 'invalid_request_error'
+
+
+def test_agent_message_subagent_task_and_parent_continuation():
+    opaque_fernet = 'gAAAAAB' + 'A' * 91 + '=='
+    child_input = [
+        {'type': 'message', 'role': 'developer', 'content': [{'type': 'input_text', 'text': '<multi_agent_mode>subagent</multi_agent_mode>'}]},
+        {
+            'type': 'agent_message',
+            'id': 'amsg_child_1',
+            'author': '/root',
+            'recipient': '/root/report_builder',
+            'content': [
+                {'type': 'input_text', 'text': 'Message Type: NEW_TASK\nTask name: /root/report_builder\nSender: /root\nPayload:\n'},
+                {'type': 'encrypted_content', 'encrypted_content': 'Build Group H Final Report PDF with exact Project A numbers.'},
+            ],
+        },
+    ]
+    with browser(['Child report built.', 'Spawning subagents.', 'All three deliverables verified.']) as (client, commands):
+        child_events = packets(
+            client.post(
+                '/v1/responses',
+                headers={'x-thread-id': 'thread-child-report'},
+                json={'input': child_input, 'stream': True},
+            ).text
+        )
+        assert child_events[-1]['type'] == 'response.completed'
+        assert 'Message Type: NEW_TASK' in commands[0]['prompt']
+        assert 'Build Group H Final Report PDF with exact Project A numbers.' in commands[0]['prompt']
+
+        parent_turn_1 = [
+            {'type': 'message', 'role': 'developer', 'content': 'Parent coordinator rules'},
+            {'type': 'message', 'role': 'user', 'content': 'Complete all deliverables and explain step by step'},
+        ]
+        first_parent = client.post(
+            '/v1/responses',
+            headers={'x-thread-id': 'thread-parent-glis1901'},
+            json={'input': parent_turn_1},
+        )
+        assert first_parent.status_code == 200
+
+        parent_turn_2 = parent_turn_1 + [
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Spawning subagents.'}]},
+            {
+                'type': 'agent_message',
+                'id': 'amsg_done_1',
+                'author': '/root/report_builder',
+                'recipient': '/root',
+                'content': [{'type': 'input_text', 'text': 'Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/report_builder\nPayload:\nReport ready (6 pages).'}],
+            },
+            {
+                'type': 'agent_message',
+                'id': 'amsg_done_2',
+                'author': '/root/slides_builder',
+                'recipient': '/root',
+                'content': [{'type': 'input_text', 'text': 'Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/slides_builder\nPayload:\nSlides ready (5 pages).'}],
+            },
+            {
+                'type': 'agent_message',
+                'id': 'amsg_note_3',
+                'author': '/root/guide_writer',
+                'recipient': '/root',
+                'content': 'Chinese guide ready.',
+            },
+            {
+                'type': 'agent_message',
+                'id': 'amsg_encrypted_4',
+                'author': '/root/legacy',
+                'recipient': '/root',
+                'content': [{'type': 'encrypted_content', 'encrypted_content': opaque_fernet}],
+            },
+        ]
+        second_parent = client.post(
+            '/v1/responses',
+            headers={'x-thread-id': 'thread-parent-glis1901'},
+            json={'input': parent_turn_2},
+        )
+        assert second_parent.status_code == 200
+        assert commands[2]['reset_chat'] is False
+        assert 'Report ready (6 pages).' in commands[2]['prompt']
+        assert 'Slides ready (5 pages).' in commands[2]['prompt']
+        assert '[Agent message from /root/guide_writer to /root]' in commands[2]['prompt']
+        assert 'Chinese guide ready.' in commands[2]['prompt']
+        assert opaque_fernet not in commands[2]['prompt']
+        assert '[Encrypted message content omitted]' in commands[2]['prompt']
+
+
+def test_historical_web_search_and_auxiliary_tool_items_are_accepted():
+    history_items = [
+        {'type': 'message', 'role': 'user', 'content': 'Check docs and summarize'},
+        {'type': 'reasoning', 'summary': [{'type': 'summary_text', 'text': 'Searching'}]},
+        {'type': 'web_search_call', 'id': 'ws_1', 'status': 'completed', 'action': {'type': 'search', 'query': 'Hessian condition number'}},
+        {'type': 'local_shell_call', 'call_id': 'sh_1', 'action': {'type': 'exec', 'command': ['ls', '-la']}},
+        {'type': 'local_shell_call_output', 'call_id': 'sh_1', 'output': 'total 8'},
+        {'type': 'tool_search_call', 'call_id': 'ts_1', 'arguments': {'query': 'compile_latex_document'}},
+        {'type': 'tool_search_output', 'call_id': 'ts_1', 'tools': [{'type': 'function', 'name': 'compile_latex_document'}]},
+        {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Initial check done.'}]},
+        {'type': 'agent_message', 'author': '/root/sub', 'recipient': '/root', 'content': [{'type': 'input_text', 'text': 'Message Type: MESSAGE\nSender: /root/sub\nPayload:\nReady to continue.'}]},
+    ]
+    with browser(['Compacted summary.', 'Final answer after history.']) as (client, commands):
+        tok_resp = client.post('/v1/responses/input_tokens', json={'input': history_items})
+        assert tok_resp.status_code == 200 and tok_resp.json()['input_tokens'] > 0
+        cmp_resp = client.post('/v1/responses/compact', json={'input': history_items})
+        assert cmp_resp.status_code == 200 and cmp_resp.json()['object'] == 'response.compaction'
+        res = client.post('/v1/responses', json={'input': history_items})
+        assert res.status_code == 200
+        assert '[Web search: Hessian condition number]' in commands[-1]['prompt']
+        assert 'Ready to continue.' in commands[-1]['prompt']

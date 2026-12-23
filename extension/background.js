@@ -18,7 +18,13 @@ const ALARM_NAME = "geb-keepalive-alarm";
 const VERTEX_MATCH_PATTERN = "https://vertexaisearch.cloud.google.com/*";
 const DEFAULT_VERTEX_HOME_URL =
   "https://vertexaisearch.cloud.google.com/home/cid/f8a26a7c-0f51-4098-bf58-52506661472b?hl=en_US";
-const EXPECTED_DRIVER_VERSION = "2.8.6";
+const EXPECTED_DRIVER_VERSION = "2.8.14";
+const WORKER_ID = globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2);
+const RECONNECT_GRACE_MS = 10000;
+const REQUEST_EVENT_BUFFER_LIMIT = 16 * 1024 * 1024;
+const REPLAYABLE_REQUEST_EVENTS = new Set([
+  "request_progress", "stream_chunk", "reply_chunk", "request_complete", "request_error"
+]);
 
 // Live non-serializable WebSocket handle & per-tab fast caches; durable settings live in chrome.storage
 const socketRuntime = {
@@ -26,32 +32,177 @@ const socketRuntime = {
   connecting: false,
   heartbeatTimer: null,
   reconnectTimer: null,
-  reconnectAttempts: 0
+  reconnectAttempts: 0,
+  protocol: null
 };
 
 const runtimeTabMeta = new Map(); // tabId -> { activeModel, capturedRpc }
-const injectedTabVersions = new Map(); // tabId -> driverVersion
+const verifiedTabBridges = new Set(); // cleared on navigation or failed probe
 const busyRequestsByTab = new Map(); // requestId -> tabId
+const idleCandidates = new Map();
+const idleRefreshes = new Map();
+const unverifiedIdleSessions = new Map();
 const preparingRequests = new Map(); // requestId -> { cancelled }
+const cancellingByTab = new Map(); // tabId -> Promise<void>
+const cancelledRequestIds = new Set(); // bounded recent cancelled requestIds
+const finishedRequestIds = new Set(); // bounded recent completed requestIds
+const requestEvents = new Map();
+const finishingRequests = new Set();
+let requestEventBufferBytes = 0;
+let reconnectGrace = null;
 let backendBusyTabIds = new Set(); // session-level active tabIds pushed by Bridge
 let managedTabOrder = new Set(); // stable admitted tabIds within maxParallelTabs
+let pendingDiscardPolicy = null;
+let discardPolicyRun = null;
+let classificationSequence = 0;
+let discardPolicySequence = 0;
 const pendingManualTabIds = new Set(); // immediate guard while new manual tab persists
 let lastSavedVertexHomeUrl = "";
 let pendingIdleExtensionReload = false;
+let idleExtensionReloadTimer = null;
+let duplicateStandby = false;
+
+async function isDuplicateStandbyActive() {
+  if (duplicateStandby) return true;
+  try {
+    const data = await chrome.storage.session.get("duplicateStandby");
+    if (data && data.duplicateStandby) {
+      duplicateStandby = true;
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+async function releaseAllDiscardLocks() {
+  try {
+    const { bridgeDiscardLocks = [] } = await chrome.storage.session.get("bridgeDiscardLocks");
+    for (const id of bridgeDiscardLocks) {
+      try {
+        const current = await chrome.tabs.get(id);
+        if (current?.autoDiscardable === false) {
+          await chrome.tabs.update(id, { autoDiscardable: true });
+        }
+      } catch (_) {}
+    }
+    await chrome.storage.session.set({ bridgeDiscardLocks: [] });
+  } catch (_) {}
+}
+
+async function handleDuplicateExtensionDetected(msg = {}) {
+  duplicateStandby = true;
+  const myExtId = String(chrome.runtime?.id || "");
+  await appendLog(
+    "warn",
+    `检测到同一浏览器已运行主插件 (${msg.primary_client_id || msg.primary_extension_id || "primary"})，当前重复插件进入静默待机并自动清理。`
+  );
+  try {
+    const tabs = (await chrome.tabs.query({ url: VERTEX_MATCH_PATTERN })) || [];
+    for (const t of tabs) {
+      if (t && t.id) {
+        chrome.tabs
+          .sendMessage(t.id, {
+            type: "GEB_REMOVE_TAKEOVER_INDICATOR",
+            extension_id: myExtId
+          })
+          .catch(() => {});
+      }
+    }
+  } catch (_) {}
+  await releaseAllDiscardLocks();
+  await disconnectWebSocket();
+  await setSessionStatus({
+    duplicateStandby: true,
+    wsConnected: false,
+    lastError: "检测到重复加载的 Bridge 插件副本，已自动停用重复项。"
+  });
+  try {
+    if (typeof chrome.management?.uninstallSelf === "function") {
+      await chrome.management.uninstallSelf({ showConfirmDialog: false });
+    }
+  } catch (_) {}
+}
+
+function rememberRequestId(ids, requestId) {
+  if (!requestId) return;
+  ids.add(requestId);
+  if (ids.size > 512) {
+    ids.delete(ids.values().next().value);
+  }
+}
+
+function sendTabMessageBounded(tabId, payload, timeoutMs = 4000) {
+  const limit = Math.max(250, Number(timeoutMs) || 4000);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`页面消息响应超时 (${limit}ms)`));
+    }, limit);
+    Promise.resolve()
+      .then(() => chrome.tabs.sendMessage(tabId, payload))
+      .then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+  });
+}
+
+function scheduleTabCancelBarrier(tabId, requestId, waitMs = 3500) {
+  const numTabId = Number(tabId);
+  if (!Number.isInteger(numTabId) || numTabId <= 0) {
+    return Promise.resolve();
+  }
+  const prev = cancellingByTab.get(numTabId) || Promise.resolve();
+  const barrier = prev
+    .catch(() => {})
+    .then(async () => {
+      try {
+        await sendTabMessageBounded(
+          numTabId,
+          {
+            type: "GEB_CANCEL_REQUEST",
+            request_id: requestId || undefined,
+            wait_ms: waitMs
+          },
+          Math.max(1000, Number(waitMs || 3500) + 1000)
+        );
+      } catch (_) {}
+    })
+    .finally(() => {
+      if (cancellingByTab.get(numTabId) === barrier) {
+        cancellingByTab.delete(numTabId);
+        maybePerformIdleExtensionReload();
+      }
+    });
+  cancellingByTab.set(numTabId, barrier);
+  return barrier;
+}
+
+function canReloadExtension() {
+  return !idleRefreshes.size && !preparingRequests.size && !busyRequestsByTab.size && !cancellingByTab.size &&
+    !finishingRequests.size && !requestEvents.size && !swPromptReassembly.size;
+}
 
 function maybePerformIdleExtensionReload() {
-  if (!pendingIdleExtensionReload) return;
-  if (busyRequestsByTab.size > 0) return;
-  pendingIdleExtensionReload = false;
-  if (typeof chrome.runtime?.reload === "function") {
-    setTimeout(() => {
-      if (busyRequestsByTab.size === 0) {
-        try {
-          chrome.runtime.reload();
-        } catch (_) {}
-      }
-    }, 150);
-  }
+  if (!pendingIdleExtensionReload || idleExtensionReloadTimer !== null || !canReloadExtension()) return;
+  idleExtensionReloadTimer = setTimeout(() => {
+    idleExtensionReloadTimer = null;
+    if (!canReloadExtension()) return;
+    pendingIdleExtensionReload = false;
+    try { chrome.runtime.reload?.(); } catch (_) {}
+  }, 150);
 }
 
 function normalizeMaxParallelTabs(val, fallback = 10) {
@@ -176,6 +327,7 @@ async function setTabManualState(tabId, explicitManual = null) {
 }
 
 async function classifyAllVertexTabs() {
+  const sequence = ++classificationSequence;
   const settings = await getSettings();
   const maxTabs = normalizeMaxParallelTabs(settings.maxParallelTabs, 10);
   const wsConnected = Boolean(socketRuntime.ws && socketRuntime.ws.readyState === WebSocket.OPEN);
@@ -269,6 +421,7 @@ async function classifyAllVertexTabs() {
   }
 
   return {
+    sequence,
     settings,
     wsConnected,
     maxTabs,
@@ -282,6 +435,7 @@ async function classifyAllVertexTabs() {
 }
 
 async function broadcastTabTakeoverStates(precomputed = null) {
+  if (await isDuplicateStandbyActive()) return;
   try {
     const cls = precomputed || (await classifyAllVertexTabs());
     for (const t of cls.allTabs) {
@@ -292,6 +446,7 @@ async function broadcastTabTakeoverStates(precomputed = null) {
         .sendMessage(t.id, { type: "GEB_TAB_TAKEOVER_STATE", state })
         .catch(() => {});
     }
+    await syncTabDiscardPolicy(cls);
   } catch (_) {}
 }
 
@@ -339,6 +494,7 @@ async function setSessionStatus(patch) {
   try {
     const current = await chrome.storage.session.get([
       "wsConnected",
+      "duplicateStandby",
       "lastError",
       "activeTabId",
       "activeTabUrl",
@@ -353,6 +509,11 @@ async function setSessionStatus(patch) {
 }
 
 async function updateActionBadge(status) {
+  if (duplicateStandby || status.duplicateStandby) {
+    await chrome.action.setBadgeText({ text: "DUP" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#64748B" });
+    return;
+  }
   const settings = await getSettings();
   if (!settings.enabled) {
     await chrome.action.setBadgeText({ text: "OFF" });
@@ -404,72 +565,160 @@ async function findBestVertexTab() {
   return activeInWindow || tabs[0];
 }
 
-async function protectTabFromFreeze(tabId) {
-  if (!tabId) return;
-  try {
-    await chrome.tabs.update(tabId, { autoDiscardable: false });
-  } catch (_) {}
+function syncTabDiscardPolicy(classification) {
+  // An older heartbeat can finish after a settings change. Keep the newest snapshot.
+  if (classification.sequence < discardPolicySequence) return discardPolicyRun;
+  discardPolicySequence = classification.sequence;
+  pendingDiscardPolicy = classification;
+  if (!discardPolicyRun) {
+    discardPolicyRun = (async () => {
+      try {
+        while (pendingDiscardPolicy) {
+          const cls = pendingDiscardPolicy;
+          pendingDiscardPolicy = null;
+          await applyTabDiscardPolicy(cls);
+        }
+      } finally {
+        discardPolicyRun = null;
+      }
+    })();
+  }
+  return discardPolicyRun;
 }
 
-async function ensureScriptsInjected(tabId) {
-  await protectTabFromFreeze(tabId);
+async function applyTabDiscardPolicy(cls) {
+  const { bridgeDiscardLocks = [] } = await chrome.storage.session.get("bridgeDiscardLocks");
+  const owned = new Set(bridgeDiscardLocks);
+  const keep = new Set(cls.allTabs.filter(t => cls.perTabState.get(t.id)?.managed ||
+    isTabCurrentlyBusy(t.id) || cancellingByTab.has(t.id)).map(t => t.id));
+  for (const tab of cls.allTabs) {
+    if (!keep.has(tab.id) || (tab.autoDiscardable !== true && owned.has(tab.id))) continue;
+    try {
+      const current = await chrome.tabs.get(tab.id);
+      if (current.autoDiscardable !== true || !isUsableVertexTabUrl(current.url)) continue;
+      await chrome.tabs.update(tab.id, { autoDiscardable: false });
+      owned.add(tab.id);
+    } catch (_) {} // The tab may have closed during classification.
+  }
+  for (const id of owned) {
+    if (keep.has(id) || isTabCurrentlyBusy(id) || cancellingByTab.has(id)) continue;
+    try {
+      const current = await chrome.tabs.get(id);
+      if (current?.autoDiscardable === false) await chrome.tabs.update(id, { autoDiscardable: true });
+      owned.delete(id);
+    } catch (error) {
+      if (/No tab with id/i.test(error.message)) owned.delete(id);
+    }
+  }
+  if (owned.size !== bridgeDiscardLocks.length || bridgeDiscardLocks.some(id => !owned.has(id))) {
+    await chrome.storage.session.set({ bridgeDiscardLocks: Array.from(owned) });
+  }
+}
+
+const tabInjections = new Map();
+
+function ensureScriptsInjected(tabId) {
+  // Chrome can keep executeScript pending indefinitely for a hung renderer.
+  // Share one attempt per document, including after its caller stops waiting.
+  const pending = tabInjections.get(tabId);
+  if (pending) return pending.result;
+  const attempt = { expired: false };
+  tabInjections.set(tabId, attempt);
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => {
+      attempt.expired = true;
+      resolve(false);
+    }, 3000);
+  });
+  const work = injectTabScripts(tabId, attempt).finally(() => {
+    clearTimeout(timer);
+    if (tabInjections.get(tabId) === attempt) tabInjections.delete(tabId);
+  });
+  attempt.result = Promise.race([work, timeout]);
+  return attempt.result;
+}
+
+async function injectTabScripts(tabId, attempt) {
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ["page-driver.js"],
-      world: "MAIN"
-    });
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ["content-bridge.js"],
       world: "ISOLATED"
     });
+    if (attempt.expired || tabInjections.get(tabId) !== attempt) return false;
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["page-driver.js"],
+      world: "MAIN"
+    });
+    return true;
   } catch (err) {
     await appendLog("warn", "Script injection skipped/failed on tab " + tabId + ": " + err.message);
+    return false;
   }
 }
 
-// Probe the receiver before sending; error pages can retain a normal tab URL.
-async function ensureTabBridgeReady(tabId) {
-  const probe = async () => {
-    const response = await chrome.tabs.sendMessage(tabId, { type: "GEB_GET_VISIBILITY" });
-    if (!response || !response.ok) throw new Error("Page bridge did not respond");
-    return response;
-  };
+async function probeTabBridge(tabId, timeoutMs = 3500) {
   try {
-    const status = await probe();
-    const needsDriverUpgrade = status.driverVersion
-      ? status.driverVersion !== EXPECTED_DRIVER_VERSION
-      : Boolean(status.visibilityState);
-    if (!needsDriverUpgrade) {
-      injectedTabVersions.set(tabId, status.driverVersion || EXPECTED_DRIVER_VERSION);
-      return;
+    const response = await sendTabMessageBounded(
+      tabId,
+      { type: "GEB_GET_VISIBILITY", expectedDriverVersion: EXPECTED_DRIVER_VERSION },
+      timeoutMs
+    );
+    if (!response?.ok || response.driverVersion !== EXPECTED_DRIVER_VERSION) {
+      throw new Error("Gemini 工作页驱动未就绪");
     }
+    verifiedTabBridges.add(tabId);
+    return response;
+  } catch (err) {
+    verifiedTabBridges.delete(tabId);
+    throw err;
+  }
+}
+
+// Error pages can retain a normal tab URL. Only a responding driver proves readiness.
+async function ensureTabBridgeReady(tabId) {
+  try {
+    await probeTabBridge(tabId);
+    return;
   } catch (_) {}
   await ensureScriptsInjected(tabId);
   try {
-    const status = await probe();
-    injectedTabVersions.set(tabId, status.driverVersion || EXPECTED_DRIVER_VERSION);
+    await probeTabBridge(tabId);
     return;
-  } catch (_) {}
+  } catch (postInjectErr) {
+    if (/工作页驱动未就绪|页面消息响应超时/i.test(postInjectErr?.message || "")) {
+      await brieflyWakeBackgroundTabForHydration(tabId, 160);
+      await new Promise((r) => setTimeout(r, 150));
+      await ensureScriptsInjected(tabId);
+      try {
+        await probeTabBridge(tabId);
+        return;
+      } catch (_) {}
+    }
+  }
 
   await appendLog("warn", `Recovering unavailable page bridge on tab #${tabId}`);
   const loaded = waitForTabComplete(tabId, 20000);
   await chrome.tabs.reload(tabId);
   await loaded;
   await ensureScriptsInjected(tabId);
-  const status = await probe();
-  injectedTabVersions.set(tabId, status.driverVersion || EXPECTED_DRIVER_VERSION);
+  try {
+    await probeTabBridge(tabId);
+    return;
+  } catch (_) {}
+  await brieflyWakeBackgroundTabForHydration(tabId, 180);
+  await new Promise((r) => setTimeout(r, 180));
+  await ensureScriptsInjected(tabId);
+  await probeTabBridge(tabId);
 }
 
 async function injectIntoExistingTabs() {
+  await syncTabDiscardPolicy(await classifyAllVertexTabs());
   const tabs = await chrome.tabs.query({ url: VERTEX_MATCH_PATTERN });
-  for (const tab of tabs) {
-    if (tab.id) {
-      await protectTabFromFreeze(tab.id);
-      await ensureScriptsInjected(tab.id);
-    }
-  }
+  await Promise.all(tabs.filter(tab => tab.id && !tab.discarded && tab.status !== "unloaded")
+    .map(tab => ensureScriptsInjected(tab.id)));
 }
 
 async function buildReportedTabsSnapshot(precomputedCls = null) {
@@ -479,25 +728,42 @@ async function buildReportedTabsSnapshot(precomputedCls = null) {
     "capturedRpc",
     "activeModel"
   ]);
-  return tabs.map((t) => {
+  return Promise.all(tabs.map(async (t) => {
+    // Keep the tab in the snapshot even when unready, so its saved session stays mapped.
+    let ready = false;
+    if (!t.discarded && t.status !== "unloaded" && t.status !== "loading") {
+      if (verifiedTabBridges.has(t.id)) {
+        ready = true;
+      } else {
+        ready = await probeTabBridge(t.id).then(() => true, () => false);
+        if (!ready && !isTabCurrentlyBusy(t.id) && !cancellingByTab.has(t.id)) {
+          if (await ensureScriptsInjected(t.id)) {
+            ready = await probeTabBridge(t.id).then(() => true, () => false);
+          }
+        }
+      }
+    }
     const meta = runtimeTabMeta.get(t.id) || {};
+    // Keep the logical slot while requests wait behind the reload barrier.
+    const refreshing = idleRefreshes.get(t.id);
     return {
       tab_id: t.id,
-      tab_url: t.url || "",
-      tab_title: t.title || "",
-      ready: Boolean(t.id),
+      tab_url: refreshing?.url || t.url || "",
+      tab_title: refreshing?.title || t.title || "",
+      ready: Boolean(refreshing) || ready,
       active_model: meta.activeModel || activeModel || "",
       captured_rpc: meta.capturedRpc !== undefined ? Boolean(meta.capturedRpc) : Boolean(capturedRpc)
     };
-  });
+  }));
 }
 
 async function reportTabStatusToBackend() {
+  if (await isDuplicateStandbyActive()) return;
   const cls = await classifyAllVertexTabs();
   const settings = cls.settings;
   const tabsSnapshot = await buildReportedTabsSnapshot(cls);
-  const primary = tabsSnapshot[0] || null;
-  const capabilities = ["multi_tab", "reset_tab", "open_session", "session_busy_sync"];
+  const primary = tabsSnapshot.find((tab) => tab.ready) || null;
+  const capabilities = ["multi_tab", "reset_tab", "open_session", "session_busy_sync", "cancel_ack", "page_bridge_probe"];
   if (settings.autoSpawnTabs !== false) {
     capabilities.push("spawn_tab");
   }
@@ -513,10 +779,11 @@ async function reportTabStatusToBackend() {
 
   sendWsJson({
     type: "tab_status",
+    extension_id: String(chrome.runtime?.id || ""),
     tab_id: primary ? primary.tab_id : null,
     tab_url: primary ? primary.tab_url : "",
     tab_title: primary ? primary.tab_title : "",
-    ready: tabsSnapshot.length > 0,
+    ready: Boolean(primary),
     driver_mode: settings.driverMode,
     captured_rpc: tabsSnapshot.some((t) => t.captured_rpc),
     active_model: primary ? primary.active_model : "",
@@ -541,6 +808,138 @@ function sendWsJson(payload) {
   }
 }
 
+function removeRequestEvents(requestId) {
+  const state = requestEvents.get(requestId);
+  if (!state) return;
+  requestEvents.delete(requestId);
+  requestEventBufferBytes -= state.bytes;
+  state.wakeHttp?.();
+}
+
+function cancelLocalRequest(requestId, fallbackTabId = 0, waitMs = 2000) {
+  rememberRequestId(cancelledRequestIds, requestId);
+  swPromptReassembly.delete(requestId);
+  swReplyReassembly.delete(requestId);
+  swReplyReassembly.delete(`${requestId}:json`);
+  removeRequestEvents(requestId);
+  const preparation = preparingRequests.get(requestId);
+  if (preparation) preparation.cancelled = true;
+  const tabId = busyRequestsByTab.get(requestId) || fallbackTabId;
+  if (busyRequestsByTab.delete(requestId)) void broadcastTabTakeoverStates();
+  const barrier = tabId && waitMs ? scheduleTabCancelBarrier(tabId, requestId, waitMs) : null;
+  maybePerformIdleExtensionReload();
+  return barrier;
+}
+
+function localRequestIds() {
+  return new Set([...preparingRequests.keys(), ...busyRequestsByTab.keys(), ...requestEvents.keys(),
+    ...finishingRequests]);
+}
+
+function endReconnectGrace(resumeIds = new Set()) {
+  const grace = reconnectGrace;
+  reconnectGrace = null;
+  if (grace) clearTimeout(grace.timer);
+  for (const id of localRequestIds()) {
+    if (!resumeIds.has(id) && !cancelledRequestIds.has(id)) cancelLocalRequest(id);
+  }
+  grace?.resolve();
+  maybePerformIdleExtensionReload();
+}
+
+function waitForReconnect() {
+  const grace = { deadline: Date.now() + RECONNECT_GRACE_MS };
+  grace.promise = new Promise(resolve => { grace.resolve = resolve; });
+  grace.timer = setTimeout(() => endReconnectGrace(), RECONNECT_GRACE_MS);
+  reconnectGrace = grace;
+}
+
+function flushRequestEvents(state) {
+  const ws = socketRuntime.ws;
+  if (socketRuntime.protocol !== "resume" || ws?.readyState !== WebSocket.OPEN) return;
+  for (const [seq, frame] of state.frames) {
+    if (seq <= state.sentThrough) continue;
+    try {
+      ws.send(frame.json);
+      state.sentThrough = seq;
+    } catch (_) {
+      ws.close(4000, "request_event_send_failed");
+      break;
+    }
+  }
+}
+
+function sendRequestLost(requestId) {
+  if (socketRuntime.protocol === "resume" && socketRuntime.ws?.readyState === WebSocket.OPEN &&
+    !sendWsJson({ type: "request_lost", request_id: requestId })) {
+    socketRuntime.ws.close(4000, "request_lost_send_failed");
+  }
+  cancelLocalRequest(requestId);
+}
+
+function sendRequestEvent(eventData) {
+  const requestId = eventData.request_id;
+  if (cancelledRequestIds.has(requestId) || finishedRequestIds.has(requestId)) return false;
+  const state = requestEvents.get(requestId);
+  if (!state || !REPLAYABLE_REQUEST_EVENTS.has(eventData.type)) return sendWsJson(eventData);
+  if (state.terminalSeq) return false;
+
+  const seq = state.nextSeq;
+  const json = JSON.stringify({ ...eventData, request_event_seq: seq });
+  // Reserve UTF-16 string storage and overhead per retained frame, across all requests.
+  const bytes = 2 * json.length + 256;
+  if (requestEventBufferBytes + bytes > REQUEST_EVENT_BUFFER_LIMIT) {
+    sendRequestLost(requestId);
+    void appendLog("error", `Request ${requestId} exceeded the unacknowledged result buffer`);
+    return false;
+  }
+  state.nextSeq += 1;
+  state.frames.set(seq, { json, bytes });
+  state.bytes += bytes;
+  requestEventBufferBytes += bytes;
+  if (eventData.type === "request_complete" || eventData.type === "request_error") state.terminalSeq = seq;
+  flushRequestEvents(state);
+  return true;
+}
+
+function acknowledgeRequestEvents(requestId, seq) {
+  const state = requestEvents.get(requestId);
+  if (!state || !Number.isSafeInteger(seq) || seq < 1 || seq > state.sentThrough) return;
+  for (const [frameSeq, frame] of state.frames) {
+    if (frameSeq > seq) break;
+    state.frames.delete(frameSeq);
+    state.bytes -= frame.bytes;
+    requestEventBufferBytes -= frame.bytes;
+  }
+  if (state.terminalSeq && seq >= state.terminalSeq) {
+    rememberRequestId(finishedRequestIds, requestId);
+    removeRequestEvents(requestId);
+    maybePerformIdleExtensionReload();
+  } else {
+    state.wakeHttp?.();
+  }
+}
+
+function acceptWelcome(msg) {
+  if (socketRuntime.protocol !== null) return;
+  const supportsResume = Array.isArray(msg.resume_request_ids);
+  socketRuntime.protocol = supportsResume ? "resume" : "legacy";
+  const resumeIds = new Set(supportsResume ? msg.resume_request_ids : []);
+  if (reconnectGrace && Date.now() >= reconnectGrace.deadline) endReconnectGrace();
+  endReconnectGrace(resumeIds);
+  for (const requestId of resumeIds) {
+    const state = requestEvents.get(requestId);
+    if (state) {
+      state.sentThrough = 0;
+      flushRequestEvents(state);
+      state.wakeHttp?.();
+    } else if (cancelledRequestIds.has(requestId) ||
+      (!busyRequestsByTab.has(requestId) && !preparingRequests.has(requestId) && !finishingRequests.has(requestId))) {
+      sendRequestLost(requestId);
+    }
+  }
+}
+
 function clearHeartbeatInterval() {
   if (socketRuntime.heartbeatTimer !== null) {
     clearInterval(socketRuntime.heartbeatTimer);
@@ -555,18 +954,19 @@ function startHeartbeatInterval() {
     void (async () => {
       const settings = await getSettings();
       const tabsSnapshot = await buildReportedTabsSnapshot();
-      const primary = tabsSnapshot[0] || null;
+      const primary = tabsSnapshot.find((tab) => tab.ready) || null;
       const preferredTabId = await getPreferredTabId();
-      const capabilities = ["multi_tab", "reset_tab", "open_session", "session_busy_sync"];
+      const capabilities = ["multi_tab", "reset_tab", "open_session", "session_busy_sync", "cancel_ack", "page_bridge_probe"];
       if (settings.autoSpawnTabs !== false && !preferredTabId) {
         capabilities.push("spawn_tab");
       }
       sendWsJson({
         type: "heartbeat",
+        extension_id: String(chrome.runtime?.id || ""),
         tab_id: primary ? primary.tab_id : null,
         tab_url: primary ? primary.tab_url : "",
         tab_title: primary ? primary.tab_title : "",
-        ready: tabsSnapshot.length > 0,
+        ready: Boolean(primary),
         driver_mode: settings.driverMode,
         captured_rpc: tabsSnapshot.some((t) => t.captured_rpc),
         capabilities,
@@ -611,6 +1011,9 @@ async function disconnectWebSocket() {
     } catch (_) {}
   }
   socketRuntime.connecting = false;
+  socketRuntime.protocol = null;
+  swPromptReassembly.clear();
+  endReconnectGrace();
   if (backendBusyTabIds.size > 0) {
     backendBusyTabIds.clear();
     void broadcastTabTakeoverStates();
@@ -619,6 +1022,11 @@ async function disconnectWebSocket() {
 }
 
 async function ensureWebSocketConnected(forceReconnect = false, fromBackoffTimer = false) {
+  if (!forceReconnect && (await isDuplicateStandbyActive())) {
+    await disconnectWebSocket();
+    await setSessionStatus({ duplicateStandby: true, wsConnected: false });
+    return;
+  }
   const settings = await getSettings();
   if (!settings.enabled) {
     socketRuntime.reconnectAttempts = 0;
@@ -631,12 +1039,7 @@ async function ensureWebSocketConnected(forceReconnect = false, fromBackoffTimer
     await disconnectWebSocket();
   }
 
-  if (
-    socketRuntime.connecting ||
-    (socketRuntime.ws &&
-      (socketRuntime.ws.readyState === WebSocket.OPEN ||
-        socketRuntime.ws.readyState === WebSocket.CONNECTING))
-  ) {
+  if (socketRuntime.connecting || socketRuntime.ws) {
     if (socketRuntime.ws && socketRuntime.ws.readyState === WebSocket.OPEN) {
       await reportTabStatusToBackend();
     }
@@ -651,9 +1054,12 @@ async function ensureWebSocketConnected(forceReconnect = false, fromBackoffTimer
   clearReconnectTimer();
   socketRuntime.connecting = true;
   const clientId = await getClientId();
+  const extId = String(chrome.runtime?.id || "");
   let targetUrl = settings.wsUrl.trim() || DEFAULT_SETTINGS.wsUrl;
   const separator = targetUrl.includes("?") ? "&" : "?";
-  targetUrl = `${targetUrl}${separator}client_id=${encodeURIComponent(clientId)}`;
+  targetUrl = `${targetUrl}${separator}client_id=${encodeURIComponent(clientId)}` +
+    (extId ? `&extension_id=${encodeURIComponent(extId)}` : "") +
+    `&worker_id=${encodeURIComponent(WORKER_ID)}`;
 
   try {
     const ws = new WebSocket(targetUrl);
@@ -666,7 +1072,9 @@ async function ensureWebSocketConnected(forceReconnect = false, fromBackoffTimer
         socketRuntime.reconnectAttempts = 0;
         clearReconnectTimer();
         await appendLog("info", "Connected to local FastAPI gateway: " + settings.wsUrl);
+        if (socketRuntime.ws !== ws) return;
         await setSessionStatus({ wsConnected: true, lastError: "" });
+        if (socketRuntime.ws !== ws) return;
         startHeartbeatInterval();
         await reportTabStatusToBackend();
       })();
@@ -675,7 +1083,10 @@ async function ensureWebSocketConnected(forceReconnect = false, fromBackoffTimer
     ws.addEventListener("message", (event) => {
       void (async () => {
         try {
+          if (socketRuntime.ws !== ws) return;
           const msg = JSON.parse(String(event.data || "{}"));
+          if (socketRuntime.protocol === null &&
+            (msg.type === "execute_prompt" || msg.type === "execute_prompt_chunk")) return;
           await handleBackendCommand(msg);
         } catch (err) {
           await appendLog("error", "Invalid WS payload: " + err.message);
@@ -685,16 +1096,20 @@ async function ensureWebSocketConnected(forceReconnect = false, fromBackoffTimer
 
     ws.addEventListener("close", () => {
       void (async () => {
+        if (socketRuntime.ws !== ws) return;
         clearHeartbeatInterval();
-        if (socketRuntime.ws === ws) {
-          socketRuntime.ws = null;
-          socketRuntime.connecting = false;
-          await setSessionStatus({ wsConnected: false });
-          const latestSettings = await getSettings();
-          if (latestSettings.enabled) {
-            scheduleReconnectWithBackoff();
-          }
+        const canResume = socketRuntime.protocol === "resume";
+        socketRuntime.ws = null;
+        socketRuntime.protocol = null;
+        socketRuntime.connecting = false;
+        swPromptReassembly.clear();
+        if (!reconnectGrace) {
+          if (canResume && localRequestIds().size) waitForReconnect();
+          else endReconnectGrace();
         }
+        maybePerformIdleExtensionReload();
+        scheduleReconnectWithBackoff();
+        await setSessionStatus({ wsConnected: false });
       })();
     });
 
@@ -841,13 +1256,86 @@ function extractVertexSessionIdFromUrl(rawUrl) {
   }
 }
 
-async function waitForSessionPageReady(tabId, targetSessionId, timeoutMs = 12000) {
+function extractVertexWorkspaceCid(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  try {
+    const u = new URL(rawUrl.trim());
+    const m = u.pathname.match(/\/(?:cid|app)\/([^/?#]+)/i);
+    return m && m[1] ? m[1] : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function alignSessionUrlWithLiveWorkspace(sessionUrl, tabs = []) {
+  if (!sessionUrl || typeof sessionUrl !== "string") return sessionUrl;
+  try {
+    const target = new URL(sessionUrl.trim());
+    const targetCid = extractVertexWorkspaceCid(sessionUrl);
+    if (!targetCid) return sessionUrl.trim();
+    const ordered = Array.isArray(tabs)
+      ? tabs.filter((t) => t && t.active).concat(tabs.filter((t) => t && !t.active))
+      : [];
+    for (const t of ordered) {
+      if (!t || !t.url) continue;
+      if (extractVertexWorkspaceCid(t.url) !== targetCid) continue;
+      const live = new URL(t.url);
+      const liveAcctMatch = live.pathname.match(/^\/u\/(\d+)\//i);
+      const targetAcctMatch = target.pathname.match(/^\/u\/(\d+)\//i);
+      if (liveAcctMatch && targetAcctMatch && liveAcctMatch[1] !== targetAcctMatch[1]) {
+        target.pathname = target.pathname.replace(/^\/u\/\d+\//i, `/u/${liveAcctMatch[1]}/`);
+        return target.toString();
+      }
+      if (liveAcctMatch && !targetAcctMatch) {
+        target.pathname = `/u/${liveAcctMatch[1]}${target.pathname}`;
+        return target.toString();
+      }
+      break;
+    }
+  } catch (_) {}
+  return sessionUrl.trim();
+}
+
+async function brieflyWakeBackgroundTabForHydration(tabId, holdMs = 240) {
+  return withTabActivationLock(async () => {
+    let prevActiveId = null;
+    try {
+      const targetTab = await chrome.tabs.get(tabId);
+      if (!targetTab || targetTab.active) return;
+      if (targetTab.windowId !== undefined) {
+        const activeInWin = await chrome.tabs.query({ active: true, windowId: targetTab.windowId });
+        if (activeInWin.length > 0 && activeInWin[0].id !== tabId) {
+          prevActiveId = activeInWin[0].id;
+        }
+      }
+      await chrome.tabs.update(tabId, { active: true });
+      await new Promise((r) => setTimeout(r, holdMs));
+      if (prevActiveId) {
+        try {
+          await chrome.tabs.update(prevActiveId, { active: true });
+        } catch (_) {}
+      }
+    } catch (_) {}
+  });
+}
+
+async function waitForSessionPageReady(tabId, targetSessionId, timeoutMs = 12000, options = {}) {
+  const requireHistory = Boolean(options && options.requireHistory);
   const startedAt = Date.now();
-  const deadline = startedAt + Math.max(1000, Number(timeoutMs) || 12000);
+  const baseTimeoutMs = Math.max(400, Number(timeoutMs) || 12000);
+  let deadline = startedAt + baseTimeoutMs;
   let lastUrl = "";
   let lastTitle = "";
   let lastActiveModel = "";
+  let sawMatchingShellWithoutHistory = false;
+  let wokeHiddenTab = false;
+  let reloaded = false;
+  let reloadCompletedAt = 0;
+  let wokeAfterReload = false;
+  let previousHistoryReady = false;
+  let blankSince = null;
   while (Date.now() < deadline) {
+    if (options.isCancelled?.()) throw new Error("请求已取消");
     let latestTab = null;
     try {
       latestTab = await chrome.tabs.get(tabId);
@@ -859,16 +1347,27 @@ async function waitForSessionPageReady(tabId, targetSessionId, timeoutMs = 12000
 
     let diag = null;
     try {
-      diag = await chrome.tabs.sendMessage(tabId, { type: "GEB_DIAGNOSE_PAGE" });
-    } catch (_) {
-      await ensureScriptsInjected(tabId);
-    }
+      diag = await sendTabMessageBounded(tabId, { type: "GEB_DIAGNOSE_PAGE", readinessOnly: true },
+        Math.min(6500, deadline - Date.now()));
+    } catch (_) {}
+    if (!diag?.ok && latestTab?.status !== "loading") await ensureScriptsInjected(tabId);
 
-    if (diag && diag.ok) {
+    let historyReady = false;
+    if (diag && diag.ok && latestTab?.status !== "loading") {
       lastUrl = diag.url || lastUrl;
       lastTitle = diag.title || lastTitle;
       if (diag.activeModel) {
         lastActiveModel = diag.activeModel;
+      }
+      if (diag.sessionErrorDetected) {
+        return {
+          ok: false,
+          session_error: true,
+          tab_url: lastUrl,
+          tab_title: lastTitle,
+          active_model: lastActiveModel,
+          error: "历史会话不存在或无法加载"
+        };
       }
       const currentSid = extractVertexSessionIdFromUrl(lastUrl);
       if (targetSessionId) {
@@ -882,13 +1381,39 @@ async function waitForSessionPageReady(tabId, targetSessionId, timeoutMs = 12000
             error: "历史会话已被重定向回空白首页"
           };
         }
-        if (currentSid === targetSessionId && diag.inputFound) {
+        if (currentSid && currentSid !== targetSessionId && Date.now() - startedAt >= 1200) {
           return {
-            ok: true,
+            ok: false,
+            redirected: true,
             tab_url: lastUrl,
             tab_title: lastTitle,
-            active_model: lastActiveModel
+            active_model: lastActiveModel,
+            error: "历史会话已跳转至其他会话地址"
           };
+        }
+        if (currentSid === targetSessionId && diag.inputFound) {
+          const historyCount =
+            (Number(diag.assistantBlocksCount) || 0) + (Number(diag.userTurnsCount) || 0);
+          if (!requireHistory) {
+            return {
+              ok: true,
+              tab_url: lastUrl,
+              tab_title: lastTitle,
+              active_model: lastActiveModel
+            };
+          }
+          historyReady = historyCount > 0;
+          if (historyReady && previousHistoryReady) {
+            return {
+              ok: true,
+              history_verified: true,
+              history_count: historyCount,
+              tab_url: lastUrl,
+              tab_title: lastTitle,
+              active_model: lastActiveModel
+            };
+          }
+          if (!historyReady) sawMatchingShellWithoutHistory = true;
         }
       } else if (diag.inputFound) {
         return {
@@ -899,14 +1424,55 @@ async function waitForSessionPageReady(tabId, targetSessionId, timeoutMs = 12000
         };
       }
     }
+    previousHistoryReady = historyReady;
+    const matchingDocument = targetSessionId && latestTab?.status === "complete" &&
+      !latestTab.pendingUrl && extractVertexSessionIdFromUrl(latestTab.url) === targetSessionId;
+    if (!options.passive && matchingDocument && !historyReady) {
+      const isTabHidden = Boolean(diag?.hidden || (latestTab && !latestTab.active));
+      if (!reloaded && !wokeHiddenTab && isTabHidden && Date.now() - startedAt >= 1500) {
+        wokeHiddenTab = true;
+        await brieflyWakeBackgroundTabForHydration(tabId, 260);
+      } else if (
+        reloaded &&
+        !wokeAfterReload &&
+        isTabHidden &&
+        reloadCompletedAt > 0 &&
+        Date.now() - reloadCompletedAt >= 1500
+      ) {
+        wokeAfterReload = true;
+        await brieflyWakeBackgroundTabForHydration(tabId, 260);
+      }
+    }
+    if (matchingDocument && !historyReady) blankSince ??= Date.now();
+    else blankSince = null;
+    const blankGraceMs = baseTimeoutMs >= 12000 ? 10000 : 3000;
+    const reloadReserveMs = baseTimeoutMs >= 20000 ? 8000 : 0;
+    if (!options.passive && !reloaded && blankSince !== null && Date.now() - blankSince >= blankGraceMs &&
+        Date.now() < deadline - reloadReserveMs) {
+      const current = await chrome.tabs.get(tabId);
+      if (current?.status === "complete" && !current.pendingUrl &&
+          extractVertexSessionIdFromUrl(current.url) === targetSessionId && !options.isCancelled?.()) {
+        reloaded = true;
+        verifiedTabBridges.delete(tabId);
+        const reloadWaitBudget = Math.max(1, deadline - Date.now() - reloadReserveMs);
+        const loaded = waitForTabComplete(tabId, reloadWaitBudget);
+        await chrome.tabs.reload(tabId);
+        await loaded;
+        reloadCompletedAt = Date.now();
+        continue;
+      }
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
   return {
     ok: false,
+    empty_history: sawMatchingShellWithoutHistory,
     tab_url: lastUrl,
     tab_title: lastTitle,
     active_model: lastActiveModel,
-    error: "等待历史会话输入框就绪超时"
+    error: sawMatchingShellWithoutHistory
+      ? "历史会话页面未加载出任何历史对话记录"
+      : "等待历史会话输入框就绪超时"
   };
 }
 
@@ -930,13 +1496,78 @@ function waitForTabComplete(tabId, timeoutMs = 12000) {
   });
 }
 
-async function prepareTabForBackgroundExecution(tab) {
+async function cleanOneIdleTab() {
+  if (!idleCandidates.size || idleRefreshes.size || !(await getSettings()).enabled) return;
+  const { managedTabs } = await classifyAllVertexTabs();
+  for (const { id } of managedTabs) {
+    const candidate = idleCandidates.get(id);
+    if (!candidate || Date.now() - candidate.at < 600000 || isTabCurrentlyBusy(id) ||
+        cancellingByTab.has(id) || requestEvents.has(candidate.requestId) ||
+        finishingRequests.has(candidate.requestId)) continue;
+    const eligible = tab => tab && !tab.active && !tab.discarded && !tab.pendingUrl &&
+      tab.status === "complete" && tab.url === candidate.url;
+    if (!eligible(await chrome.tabs.get(id))) continue;
+    const probe = await sendTabMessageBounded(id, { type: "GEB_IDLE_SAFE" }, 2000).catch(() => null);
+    if (probe?.safe !== true || probe.url !== candidate.url) {
+      if (!candidate.deferred) sendWsJson({type:"log", level:"info", message:"Idle refresh deferred #" + id});
+      candidate.deferred = true;
+      continue;
+    }
+    const tab = await chrome.tabs.get(id);
+    if (!eligible(tab) || idleCandidates.get(id) !== candidate || Date.now() - candidate.at < 600000 || idleRefreshes.size ||
+        isTabCurrentlyBusy(id) || cancellingByTab.has(id)) continue;
+    idleCandidates.delete(id);
+    const job = { url: tab.url, title: tab.title };
+    idleRefreshes.set(id, job);
+    job.done = Promise.resolve().then(async () => {
+      const loaded = waitForTabComplete(id, 12000);
+      await chrome.tabs.reload(id);
+      await loaded;
+      const verify = () => waitForSessionPageReady(id, extractVertexSessionIdFromUrl(job.url),
+        12000, { requireHistory: true, passive: true });
+      let restored = await verify();
+      if (restored.redirected && !job.activated) {
+        const current = await chrome.tabs.get(id);
+        if (!job.activated && !current.active && !current.pendingUrl && current.status === "complete" &&
+            current.url === computeCleanVertexHomeUrl(job.url)) {
+          const retry = waitForTabComplete(id, 12000);
+          await chrome.tabs.update(id, { url: job.url });
+          await retry;
+          restored = await verify();
+        }
+      }
+      if (!restored.history_verified || restored.tab_url !== job.url) {
+        throw new Error("原会话或历史未通过验证");
+      }
+      sendWsJson({type:"log", level:"info", message:"Idle refresh verified #" + id});
+    }).catch(err => {
+      if (idleRefreshes.get(id) === job) unverifiedIdleSessions.set(id, job.url);
+      return appendLog("warn", "Idle refresh #" + id + ": " + err.message);
+    })
+      .finally(() => {
+        idleRefreshes.delete(id);
+        maybePerformIdleExtensionReload();
+        void reportTabStatusToBackend().catch(() => {});
+      });
+    return job.done;
+  }
+}
+
+async function prepareTabForBackgroundExecution(tab, options = {}) {
+  idleCandidates.delete(tab.id);
+  const refresh = idleRefreshes.get(tab.id);
+  if (refresh) await refresh.done;
+  if (options.isCancelled?.()) throw new Error("请求已取消");
+  const unverified = unverifiedIdleSessions.get(tab.id);
+  const expectedSessionId = String(options.expectedSessionId ||
+    (options.continuation && extractVertexSessionIdFromUrl(unverified)) || "").trim();
+  const requireExistingHistory = Boolean(options.requireExistingHistory || (options.continuation && unverified));
   let freshTab = tab;
   try {
     freshTab = await chrome.tabs.get(tab.id);
   } catch (_) {}
 
-  await protectTabFromFreeze(freshTab.id);
+  await syncTabDiscardPolicy(await classifyAllVertexTabs());
 
   // If Chrome Memory Saver discarded/unloaded the background tab, reload it silently.
   // Note: Do NOT force `active: true` here so multiple tabs in the same Chrome window
@@ -948,12 +1579,30 @@ async function prepareTabForBackgroundExecution(tab) {
     await reloadWait;
     await new Promise((r) => setTimeout(r, 650));
     await ensureScriptsInjected(freshTab.id);
-    injectedTabVersions.set(freshTab.id, EXPECTED_DRIVER_VERSION);
     try {
       freshTab = await chrome.tabs.get(freshTab.id);
     } catch (_) {}
   }
 
+  if (expectedSessionId || requireExistingHistory) {
+    const targetSid = expectedSessionId || extractVertexSessionIdFromUrl(freshTab.url || "");
+    if (!targetSid) throw new Error("ERR_EMPTY_SESSION_FOR_DELTA: 当前标签页缺少历史会话地址");
+    const timeoutMs = globalThis.__GEB_WAKE_PROBE_TIMEOUT_MS__ ?? 20000;
+    const ready = await waitForSessionPageReady(freshTab.id, targetSid, timeoutMs, {
+      requireHistory: requireExistingHistory,
+      isCancelled: options.isCancelled
+    });
+    if (!ready.ok) {
+      if (ready.redirected || ready.session_error) throw new Error(`ERR_EMPTY_SESSION_FOR_DELTA: ${ready.error}`);
+      throw new Error(ready.error);
+    }
+    if (ready.active_model) {
+      const prevMeta = runtimeTabMeta.get(freshTab.id) || {};
+      runtimeTabMeta.set(freshTab.id, { ...prevMeta, activeModel: ready.active_model });
+    }
+  }
+
+  if (unverified && (options.continuation || options.reset)) unverifiedIdleSessions.delete(tab.id);
   return freshTab;
 }
 
@@ -967,7 +1616,7 @@ async function spawnParallelWorkerTab(baseUrlHint = "", preserveSessionUrl = fal
 
   let targetUrl = "";
   if (preserveSessionUrl && isUsableVertexTabUrl(baseUrlHint)) {
-    targetUrl = baseUrlHint.trim();
+    targetUrl = alignSessionUrlWithLiveWorkspace(baseUrlHint.trim(), allVertexTabs);
   } else {
     targetUrl = await resolvePreferredVertexHomeUrl(allVertexTabs, baseUrlHint);
   }
@@ -984,21 +1633,44 @@ async function spawnParallelWorkerTab(baseUrlHint = "", preserveSessionUrl = fal
 
   const loadPromise =
     created.status === "complete" ? Promise.resolve() : waitForTabComplete(created.id, 14000);
-  await protectTabFromFreeze(created.id);
   managedTabOrder.add(created.id);
+  await syncTabDiscardPolicy(await classifyAllVertexTabs());
   await loadPromise;
   await new Promise((r) => setTimeout(r, 600));
-  await ensureScriptsInjected(created.id);
-  injectedTabVersions.set(created.id, EXPECTED_DRIVER_VERSION);
 
   const targetSid = preserveSessionUrl ? extractVertexSessionIdFromUrl(targetUrl) : "";
   let sessionProbe = null;
+  let sessionRestored = undefined;
   if (targetSid) {
-    sessionProbe = await waitForSessionPageReady(created.id, targetSid, 10000);
+    const probeTimeoutMs =
+      typeof globalThis.__GEB_SPAWN_PROBE_TIMEOUT_MS__ === "number"
+        ? globalThis.__GEB_SPAWN_PROBE_TIMEOUT_MS__
+        : 24000;
+    sessionProbe = await waitForSessionPageReady(created.id, targetSid, probeTimeoutMs, {
+      requireHistory: true
+    });
+    sessionRestored = Boolean(sessionProbe.ok);
     if (sessionProbe.active_model) {
       const prevMeta = runtimeTabMeta.get(created.id) || {};
       runtimeTabMeta.set(created.id, { ...prevMeta, activeModel: sessionProbe.active_model });
     }
+    if (!sessionProbe.ok) {
+      if (!sessionProbe.redirected && !sessionProbe.session_error) {
+        throw new Error(sessionProbe.error);
+      }
+      const cleanHomeUrl =
+        computeCleanVertexHomeUrl(targetUrl) ||
+        (await resolvePreferredVertexHomeUrl(allVertexTabs, baseUrlHint));
+      if (cleanHomeUrl && extractVertexSessionIdFromUrl(sessionProbe.tab_url || targetUrl)) {
+        const resetWait = waitForTabComplete(created.id, 12000);
+        await chrome.tabs.update(created.id, { url: cleanHomeUrl });
+        await resetWait;
+        await new Promise((r) => setTimeout(r, 500));
+        await ensureTabBridgeReady(created.id);
+      }
+    }
+  } else {
+    await ensureTabBridgeReady(created.id);
   }
 
   let latest = created;
@@ -1008,42 +1680,39 @@ async function spawnParallelWorkerTab(baseUrlHint = "", preserveSessionUrl = fal
 
   await appendLog("info", `Spawned parallel worker tab #${latest.id}`);
   await reportTabStatusToBackend();
+  const resolvedTabUrl =
+    sessionRestored === false
+      ? latest.url || computeCleanVertexHomeUrl(targetUrl)
+      : (sessionProbe && sessionProbe.tab_url) || latest.url || targetUrl;
   return {
     tab_id: latest.id,
-    tab_url: (sessionProbe && sessionProbe.tab_url) || latest.url || targetUrl,
+    tab_url: resolvedTabUrl,
     tab_title: (sessionProbe && sessionProbe.tab_title) || latest.title || "Gemini Enterprise",
     active_model: (sessionProbe && sessionProbe.active_model) || "",
+    ...(sessionRestored !== undefined ? { session_restored: sessionRestored } : {}),
     ready: true
   };
 }
 
 async function resetTabChatWithFallback(tab) {
-  let pageHidden = !tab.active;
-  try {
-    const vis = await chrome.tabs.sendMessage(tab.id, { type: "GEB_GET_VISIBILITY" });
-    if (vis && typeof vis.hidden === "boolean") {
-      pageHidden = vis.hidden;
-    }
-  } catch (_) {}
-
   const preCleanUrl = computeCleanVertexHomeUrl(tab.url || "");
 
-  // When page is hidden in a background tab and currently sits on an active `/r/session/...` URL,
-  // navigating directly via `chrome.tabs.update` avoids restricted hidden-DOM transition animations!
-  if (pageHidden && preCleanUrl && preCleanUrl !== tab.url) {
-    await appendLog("info", "Background tab fast URL reset -> " + preCleanUrl);
+  // Full navigation drops the old document, including on foreground workers.
+  if (preCleanUrl && extractVertexSessionIdFromUrl(tab.url)) {
     const loadPromise = waitForTabComplete(tab.id, 12000);
     await chrome.tabs.update(tab.id, { url: preCleanUrl });
     await loadPromise;
     await new Promise((r) => setTimeout(r, 650));
     await ensureScriptsInjected(tab.id);
-    return true;
+    const current = await chrome.tabs.get(tab.id);
+    if (current.status === "complete" && !current.pendingUrl && current.url === preCleanUrl) return true;
+    throw new Error("新会话首页未就绪，已停止发送");
   }
 
   await ensureScriptsInjected(tab.id);
   let inPageResult = null;
   try {
-    inPageResult = await chrome.tabs.sendMessage(tab.id, { type: "GEB_TRIGGER_NEW_CHAT" });
+    inPageResult = await sendTabMessageBounded(tab.id, { type: "GEB_TRIGGER_NEW_CHAT" }, 10000);
   } catch (_) {}
 
   if (inPageResult && inPageResult.cleared) {
@@ -1150,15 +1819,63 @@ async function prepareAttachmentsForTab(tabId, requestId, rawAttachments) {
 }
 
 async function deliverResultToBackend(eventData) {
-  if (
-    eventData &&
-    (eventData.type === "request_complete" || eventData.type === "request_error") &&
-    eventData.request_id
-  ) {
-    if (busyRequestsByTab.delete(eventData.request_id)) {
-      void broadcastTabTakeoverStates();
+  const requestId = eventData.request_id;
+  if (cancelledRequestIds.has(requestId) || finishedRequestIds.has(requestId) || finishingRequests.has(requestId)) return;
+  const state = requestEvents.get(requestId);
+  const terminal = eventData.type === "request_complete" || eventData.type === "request_error";
+  if (state?.terminalSeq) return;
+  if (state && !terminal) {
+    if (eventData.type === "request_progress") {
+      const submitted = eventData.submitted === true || eventData.dom_len > 0 || eventData.net_len > 0;
+      const tabReset = Boolean(eventData.tab_reset);
+      const newEvidence = (submitted && !state.submitted) || (tabReset && !state.tabReset);
+      if (!newEvidence && socketRuntime.protocol !== "resume") return;
+      state.submitted ||= submitted;
+      state.tabReset ||= tabReset;
+    }
+    sendRequestEvent(eventData);
+    return;
+  }
+  if (terminal) {
+    finishingRequests.add(requestId);
+    const id = busyRequestsByTab.get(requestId);
+    if (id && eventData.type === "request_complete" && extractVertexSessionIdFromUrl(eventData.tab_url)) {
+      idleCandidates.set(id, { requestId, url: eventData.tab_url, at: Date.now() });
+      sendWsJson({type:"log", level:"info", message:"Idle timer started #" + id});
+    }
+    if (busyRequestsByTab.delete(requestId)) void broadcastTabTakeoverStates();
+  }
+  try {
+    await forwardResult(eventData, state);
+  } finally {
+    if (terminal) {
+      finishingRequests.delete(requestId);
+      if (!requestEvents.has(requestId)) rememberRequestId(finishedRequestIds, requestId);
+      maybePerformIdleExtensionReload();
     }
   }
+}
+
+function waitForHttpResultLane(requestId, state) {
+  if (!state) return Promise.resolve(true);
+  return new Promise(resolve => {
+    const finish = available => {
+      clearTimeout(timer);
+      delete state.wakeHttp;
+      resolve(available);
+    };
+    const timer = setTimeout(() => finish(false), RECONNECT_GRACE_MS);
+    state.wakeHttp = () => {
+      if (requestEvents.get(requestId) !== state) finish(false);
+      else if (!state.frames.size && socketRuntime.protocol === "resume" &&
+        socketRuntime.ws?.readyState === WebSocket.OPEN) finish(true);
+    };
+    state.wakeHttp();
+  });
+}
+
+async function forwardResult(eventData, state) {
+  const requestId = eventData.request_id;
   const replyStr = String(eventData.reply || "");
   const hasMediaOutputs = (eventData.output_images || []).length > 0 || (eventData.output_files || []).length > 0;
   if (eventData.type === "request_complete" && (replyStr.length > LARGE_REPLY_THRESHOLD || hasMediaOutputs)) {
@@ -1166,8 +1883,12 @@ async function deliverResultToBackend(eventData) {
     const clientId = await getClientId();
     const callbackUrl = eventData.callback_url || deriveCallbackUrlFromWs(settings.wsUrl);
     try {
-      const resp = await fetch(callbackUrl, {
+      // The HTTP terminal result must follow all previously sent WebSocket frames.
+      const httpReady = await waitForHttpResultLane(requestId, state);
+      if (state && requestEvents.get(requestId) !== state) return;
+      const resp = httpReady && !cancelledRequestIds.has(requestId) && await fetch(callbackUrl, {
         method: "POST",
+        signal: globalThis.AbortSignal?.timeout?.(RECONNECT_GRACE_MS),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           client_id: clientId,
@@ -1183,51 +1904,62 @@ async function deliverResultToBackend(eventData) {
           tab_title: eventData.tab_title || null
         })
       });
-      if (resp.ok) {
-        maybePerformIdleExtensionReload();
+      if (resp?.ok) {
+        removeRequestEvents(requestId);
         return;
       }
     } catch (_) {
       // Fallback to chunked WebSocket frames below if HTTP callback fails
     }
 
-    if (!socketRuntime.ws || socketRuntime.ws.readyState !== WebSocket.OPEN) {
+    if (state && requestEvents.get(requestId) !== state) return;
+    if (!state && socketRuntime.ws?.readyState !== WebSocket.OPEN) {
       await ensureWebSocketConnected(false);
     }
     const chunkSize = 24576;
     const totalChunks = Math.ceil(replyStr.length / chunkSize);
     for (let i = 0; i < totalChunks; i += 1) {
-      sendWsJson({
+      if (!sendRequestEvent({
         type: "reply_chunk",
-        request_id: eventData.request_id,
+        request_id: requestId,
         chunk_index: i,
         total_chunks: totalChunks,
         data: replyStr.slice(i * chunkSize, (i + 1) * chunkSize)
-      });
+      })) return;
     }
-    sendWsJson({
+    sendRequestEvent({
       ...eventData,
       reply: "",
-      chunked: true,
+      chunked: totalChunks > 0,
       total_chunks: totalChunks
     });
-    maybePerformIdleExtensionReload();
     return;
   }
 
-  if (!socketRuntime.ws || socketRuntime.ws.readyState !== WebSocket.OPEN) {
+  if (!state && socketRuntime.ws?.readyState !== WebSocket.OPEN) {
     await ensureWebSocketConnected(false);
   }
-  sendWsJson(eventData);
-  maybePerformIdleExtensionReload();
+  sendRequestEvent(eventData);
 }
 
 async function handleBackendCommand(msg) {
   const type = msg.type || "";
+  if (type === "duplicate_extension_detected") {
+    await handleDuplicateExtensionDetected(msg);
+    return;
+  }
   if (Array.isArray(msg.busy_tab_ids)) {
     applyBackendBusyTabIds(msg.busy_tab_ids);
   }
-  if (type === "sync_busy_tabs" || type === "welcome" || type === "pong" || type === "ack") {
+  if (type === "welcome") {
+    acceptWelcome(msg);
+    return;
+  }
+  if (type === "request_event_ack") {
+    if (socketRuntime.protocol === "resume") acknowledgeRequestEvents(msg.request_id, msg.request_event_seq);
+    return;
+  }
+  if (type === "sync_busy_tabs" || type === "pong" || type === "ack") {
     return;
   }
   if (type === "ping") {
@@ -1252,9 +1984,10 @@ async function handleBackendCommand(msg) {
   }
 
   if (type === "reload_extension") {
-    if (msg.when_idle && busyRequestsByTab.size > 0) {
+    if (msg.when_idle) {
       pendingIdleExtensionReload = true;
-      sendWsJson({ type: "reload_extension_ack", ok: true, deferred: true });
+      sendWsJson({ type: "reload_extension_ack", ok: true, deferred: !canReloadExtension() });
+      maybePerformIdleExtensionReload();
       return;
     }
     sendWsJson({ type: "reload_extension_ack", ok: true });
@@ -1300,6 +2033,9 @@ async function handleBackendCommand(msg) {
       if (!rawTab || !rawTab.id) {
         throw new Error("未找到对应的 Google 工作标签页");
       }
+      if (cancellingByTab.has(rawTab.id)) {
+        await cancellingByTab.get(rawTab.id);
+      }
       const tab = await prepareTabForBackgroundExecution(rawTab);
       const ok = await resetTabChatWithFallback(tab);
       await reportTabStatusToBackend();
@@ -1322,49 +2058,81 @@ async function handleBackendCommand(msg) {
 
   if (type === "open_session") {
     const openId = msg.open_id || "";
-    const sessionUrl = String(msg.session_url || "").trim();
-    const targetSid = extractVertexSessionIdFromUrl(sessionUrl);
+    const rawSessionUrl = String(msg.session_url || "").trim();
+    const targetSid = extractVertexSessionIdFromUrl(rawSessionUrl);
+    const requireHistory = msg.require_history !== false;
+    const openTimeoutMs = Number(msg.timeout_ms) || 24000;
     try {
-      if (!sessionUrl || !sessionUrl.startsWith("https://vertexaisearch.cloud.google.com") || !targetSid) {
+      if (!rawSessionUrl || !rawSessionUrl.startsWith("https://vertexaisearch.cloud.google.com") || !targetSid) {
         throw new Error("无效的历史会话地址");
       }
       const rawTab = await findTargetVertexTab(msg.tab_id);
       if (!rawTab || !rawTab.id) {
         throw new Error("未找到对应的 Google 工作标签页");
       }
+      if (cancellingByTab.has(rawTab.id)) {
+        await cancellingByTab.get(rawTab.id);
+      }
+      const cls = await classifyAllVertexTabs();
+      const sessionUrl = alignSessionUrlWithLiveWorkspace(rawSessionUrl, cls.allTabs);
       const tab = await prepareTabForBackgroundExecution(rawTab);
       const currentSid = extractVertexSessionIdFromUrl(tab.url || "");
-      if (currentSid !== targetSid) {
+      if (currentSid !== targetSid || (tab.url && tab.url !== sessionUrl && sessionUrl !== rawSessionUrl)) {
         const loadPromise = waitForTabComplete(tab.id, 14000);
         await chrome.tabs.update(tab.id, { url: sessionUrl });
         await loadPromise;
         await new Promise((r) => setTimeout(r, 450));
       }
-      await ensureTabBridgeReady(tab.id);
-      const readyRes = await waitForSessionPageReady(tab.id, targetSid, 12000);
+      const readyRes = await waitForSessionPageReady(tab.id, targetSid, openTimeoutMs, {
+        requireHistory
+      });
       if (readyRes.active_model) {
         const prevMeta = runtimeTabMeta.get(tab.id) || {};
         runtimeTabMeta.set(tab.id, { ...prevMeta, activeModel: readyRes.active_model });
       }
-      await reportTabStatusToBackend();
+      let finalTabUrl = readyRes.tab_url || "";
+      if (readyRes.redirected || readyRes.session_error) {
+        let curTab = tab;
+        try {
+          curTab = (await chrome.tabs.get(tab.id)) || tab;
+        } catch (_) {}
+        const lingeringUrl = (curTab && curTab.url) || finalTabUrl || sessionUrl;
+        if (extractVertexSessionIdFromUrl(lingeringUrl)) {
+          const cleanHomeUrl =
+            computeCleanVertexHomeUrl(lingeringUrl) ||
+            (await resolvePreferredVertexHomeUrl(cls.allTabs, lingeringUrl));
+          if (cleanHomeUrl) {
+            const resetWait = waitForTabComplete(tab.id, 12000);
+            await chrome.tabs.update(tab.id, { url: cleanHomeUrl });
+            await resetWait;
+            await new Promise((r) => setTimeout(r, 450));
+            await ensureScriptsInjected(tab.id);
+            finalTabUrl = cleanHomeUrl;
+          }
+        }
+      }
       sendWsJson({
         type: "open_session_result",
         open_id: openId,
         ok: Boolean(readyRes.ok),
+        redirected: Boolean(readyRes.redirected),
+        session_error: Boolean(readyRes.session_error),
+        empty_history: Boolean(readyRes.empty_history),
         tab_id: tab.id,
-        tab_url: readyRes.tab_url || "",
+        tab_url: finalTabUrl,
         tab_title: readyRes.tab_title || "",
         active_model: readyRes.active_model || "",
         error: readyRes.ok ? undefined : (readyRes.error || "历史会话未能打开或已被重定向")
       });
+      await reportTabStatusToBackend().catch(() => {});
     } catch (err) {
-      await reportTabStatusToBackend();
       sendWsJson({
         type: "open_session_result",
         open_id: openId,
         ok: false,
         error: err && err.message ? err.message : String(err)
       });
+      await reportTabStatusToBackend().catch(() => {});
     }
     return;
   }
@@ -1372,6 +2140,9 @@ async function handleBackendCommand(msg) {
   if (type === "execute_prompt_chunk") {
     // Buffer chunks safely inside Service Worker FIRST so any subsequent tab wake/reload/new_chat
     // navigation during `execute_prompt` NEVER wipes buffered prompt chunks!
+    if (!msg.request_id || cancelledRequestIds.has(msg.request_id) || finishedRequestIds.has(msg.request_id) ||
+      preparingRequests.has(msg.request_id) || busyRequestsByTab.has(msg.request_id) ||
+      requestEvents.has(msg.request_id) || finishingRequests.has(msg.request_id)) return;
     let entry = swPromptReassembly.get(msg.request_id);
     if (!entry) {
       entry = { parts: [], total: msg.total_chunks || 0 };
@@ -1384,23 +2155,28 @@ async function handleBackendCommand(msg) {
 
   if (type === "execute_prompt") {
     const requestId = msg.request_id;
-    if (preparingRequests.has(requestId) || busyRequestsByTab.has(requestId)) return;
+    if (!requestId || cancelledRequestIds.has(requestId) || finishedRequestIds.has(requestId)) return;
+    if (preparingRequests.has(requestId) || busyRequestsByTab.has(requestId) ||
+      requestEvents.has(requestId) || finishingRequests.has(requestId)) return;
     const preparation = { cancelled: false };
     preparingRequests.set(requestId, preparation);
+    if (socketRuntime.protocol === "resume") {
+      requestEvents.set(requestId, { nextSeq: 1, sentThrough: 0, bytes: 0, frames: new Map() });
+    }
     let tabResetDone = false;
     try {
       let assembledPrompt = String(msg.prompt || "");
+      const entry = swPromptReassembly.get(requestId);
+      swPromptReassembly.delete(requestId);
       if (msg.chunked) {
-        const entry = swPromptReassembly.get(requestId);
-        swPromptReassembly.delete(requestId);
         const total = msg.total_chunks || (entry ? entry.total : 0);
         assembledPrompt = assembleChunks(entry, total);
       }
 
       const rawTab = await findTargetVertexTab(msg.tab_id);
-      if (preparation.cancelled) return;
+      if (preparation.cancelled || cancelledRequestIds.has(requestId)) return;
       if (!rawTab || !rawTab.id) {
-        sendWsJson({
+        await deliverResultToBackend({
           type: "request_error",
           request_id: requestId,
           submitted: false,
@@ -1409,6 +2185,23 @@ async function handleBackendCommand(msg) {
         });
         return;
       }
+      if (cancellingByTab.has(rawTab.id)) {
+        await cancellingByTab.get(rawTab.id);
+      }
+      if (preparation.cancelled || cancelledRequestIds.has(requestId)) return;
+      if (msg.supersede_stale) {
+        let evictedStale = false;
+        for (const [staleReqId, staleTabId] of Array.from(busyRequestsByTab.entries())) {
+          if (staleTabId === rawTab.id) {
+            cancelLocalRequest(staleReqId, 0, 0);
+            evictedStale = true;
+          }
+        }
+        if (evictedStale) {
+          await scheduleTabCancelBarrier(rawTab.id, "", 2500);
+        }
+      }
+      if (preparation.cancelled) return;
       if (Array.from(busyRequestsByTab.values()).includes(rawTab.id)) {
         throw new Error("该 Google 标签页仍在处理上一项请求");
       }
@@ -1417,7 +2210,13 @@ async function handleBackendCommand(msg) {
       sendWsJson({ type: "request_ack", request_id: requestId, tab_id: rawTab.id });
       void broadcastTabTakeoverStates();
 
-      const tab = await prepareTabForBackgroundExecution(rawTab);
+      let tab = await prepareTabForBackgroundExecution(rawTab, {
+        continuation: !msg.reset_chat,
+        reset: Boolean(msg.reset_chat),
+        expectedSessionId: msg.reset_chat ? "" : String(msg.expected_session_id || ""),
+        requireExistingHistory: !msg.reset_chat && Boolean(msg.require_existing_history),
+        isCancelled: () => preparation.cancelled
+      });
 
       await appendLog(
         "info",
@@ -1429,15 +2228,21 @@ async function handleBackendCommand(msg) {
       );
 
       if (preparation.cancelled) return;
-      await ensureTabBridgeReady(tab.id);
-      if (preparation.cancelled) return;
-
       let remainingResetChat = Boolean(msg.reset_chat);
       if (remainingResetChat) {
+        if (reconnectGrace) await reconnectGrace.promise;
+        if (preparation.cancelled) return;
         const resetDone = await resetTabChatWithFallback(tab);
         if (resetDone) {
           tabResetDone = true;
           remainingResetChat = false;
+          try {
+            tab = (await chrome.tabs.get(tab.id)) || tab;
+          } catch (_) {}
+          if (!preparation.cancelled && requestEvents.has(requestId)) {
+            await deliverResultToBackend({ type: "request_progress", request_id: requestId, tab_id: tab.id,
+              submitted: false, tab_reset: true });
+          }
         }
       }
 
@@ -1461,6 +2266,7 @@ async function handleBackendCommand(msg) {
               data: assembledPrompt.slice(i * TAB_IPC_CHUNK_SIZE, (i + 1) * TAB_IPC_CHUNK_SIZE)
             });
           }
+          if (reconnectGrace) await reconnectGrace.promise;
           if (preparation.cancelled) return;
           await chrome.tabs.sendMessage(tab.id, {
             type: "GEB_EXECUTE_PROMPT",
@@ -1474,6 +2280,8 @@ async function handleBackendCommand(msg) {
             video_generation: Boolean(msg.video_generation),
             target_model: msg.target_model || null,
             reset_chat: remainingResetChat,
+            require_existing_history: Boolean(msg.require_existing_history),
+            expected_session_id: msg.expected_session_id || "",
             timeout_ms: msg.timeout_ms || 600000,
             driver_config: {
               driverMode: settings.driverMode,
@@ -1484,6 +2292,7 @@ async function handleBackendCommand(msg) {
             }
           });
         } else {
+          if (reconnectGrace) await reconnectGrace.promise;
           if (preparation.cancelled) return;
           await chrome.tabs.sendMessage(tab.id, {
             type: "GEB_EXECUTE_PROMPT",
@@ -1497,6 +2306,8 @@ async function handleBackendCommand(msg) {
             video_generation: Boolean(msg.video_generation),
             target_model: msg.target_model || null,
             reset_chat: remainingResetChat,
+            require_existing_history: Boolean(msg.require_existing_history),
+            expected_session_id: msg.expected_session_id || "",
             timeout_ms: msg.timeout_ms || 600000,
             driver_config: {
               driverMode: settings.driverMode,
@@ -1509,13 +2320,32 @@ async function handleBackendCommand(msg) {
         }
       };
 
-      await dispatchToReadyTab();
+      try {
+        await dispatchToReadyTab();
+      } catch (err) {
+        if (!/Receiving end does not exist/i.test(err?.message || "")) throw err;
+        verifiedTabBridges.delete(tab.id);
+        if (preparation.cancelled) return;
+        // Chrome found no receiver. Resend all chunks after recovery without resetting the chat again.
+        await ensureTabBridgeReady(tab.id);
+        if (preparation.cancelled) return;
+        try {
+          await dispatchToReadyTab();
+        } catch (retryError) {
+          if (/Receiving end does not exist/i.test(retryError?.message || "")) {
+            verifiedTabBridges.delete(tab.id);
+          }
+          throw retryError;
+        }
+      }
     } catch (err) {
-      if (busyRequestsByTab.delete(requestId)) {
-        void broadcastTabTakeoverStates();
+      const failedTabId = busyRequestsByTab.get(requestId);
+      if (failedTabId && !verifiedTabBridges.has(failedTabId) && !preparation.cancelled) {
+        if (busyRequestsByTab.delete(requestId)) void broadcastTabTakeoverStates();
+        await reportTabStatusToBackend().catch(() => {});
       }
       if (!preparation.cancelled) {
-        sendWsJson({
+        await deliverResultToBackend({
           type: "request_error",
           request_id: requestId,
           submitted: false,
@@ -1523,34 +2353,35 @@ async function handleBackendCommand(msg) {
           error: "Gemini 工作页面恢复或发送失败: " + err.message
         });
       }
-      maybePerformIdleExtensionReload();
     } finally {
       preparingRequests.delete(requestId);
       if (preparation.cancelled && busyRequestsByTab.delete(requestId)) {
         void broadcastTabTakeoverStates();
-        maybePerformIdleExtensionReload();
       }
+      maybePerformIdleExtensionReload();
     }
     return;
   }
 
   if (type === "cancel_request") {
-    const requestId = msg.request_id;
-    if (!requestId) return;
-    swPromptReassembly.delete(requestId);
-    const preparation = preparingRequests.get(requestId);
-    if (preparation) preparation.cancelled = true;
-    const tabId = busyRequestsByTab.get(requestId) || Number(msg.tab_id);
-    if (tabId) {
-      try {
-        await chrome.tabs.sendMessage(tabId, {
-          type: "GEB_CANCEL_REQUEST",
-          request_id: requestId
-        });
-      } catch (_) {}
+    const requestId = msg.request_id || "";
+    const cancelId = msg.cancel_id || "";
+    if (!requestId && !msg.tab_id && !cancelId) return;
+    const mappedTabId = requestId ? busyRequestsByTab.get(requestId) : undefined;
+    const tabId = mappedTabId || Number(msg.tab_id) || 0;
+    if (requestId) {
+      await cancelLocalRequest(requestId, tabId, msg.wait_ms || 3500);
+    } else if (tabId > 0) {
+      await scheduleTabCancelBarrier(tabId, requestId, msg.wait_ms || 3500);
     }
-    if (!preparation && busyRequestsByTab.delete(requestId)) {
-      void broadcastTabTakeoverStates();
+    if (cancelId || requestId) {
+      sendWsJson({
+        type: "cancel_request_ack",
+        cancel_id: cancelId,
+        request_id: requestId,
+        tab_id: tabId > 0 ? tabId : null,
+        ok: true
+      });
     }
     maybePerformIdleExtensionReload();
   }
@@ -1582,14 +2413,37 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
     void ensureWebSocketConnected(false);
+    void cleanOneIdleTab().catch(() => {});
   }
 });
 
+function releaseDiscardedRequests(tabId) {
+  // A discarded document no longer has a driver. Hidden/loading tabs can
+  // still finish, and a terminal result may already be buffered for replay.
+  if (socketRuntime.protocol !== "resume") return;
+  for (const [id, owner] of busyRequestsByTab) {
+    if (owner !== tabId || preparingRequests.has(id) || finishingRequests.has(id)) continue;
+    const state = requestEvents.get(id);
+    if (!state?.submitted || state.terminalSeq) continue;
+    swReplyReassembly.delete(id);
+    swReplyReassembly.delete(`${id}:json`);
+    sendRequestLost(id);
+  }
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === "loading") injectedTabVersions.delete(tabId);
+  if (changeInfo.status === "loading" || changeInfo.discarded ||
+      (changeInfo.url && changeInfo.url !== idleCandidates.get(tabId)?.url)) idleCandidates.delete(tabId);
+  if (changeInfo.url && !isUsableVertexTabUrl(changeInfo.url)) {
+    if (managedTabOrder.delete(tabId)) void broadcastTabTakeoverStates();
+  }
+  if (changeInfo.status === "loading" || changeInfo.discarded) {
+    verifiedTabBridges.delete(tabId);
+    tabInjections.delete(tabId);
+  }
+  if (changeInfo.discarded === true) releaseDiscardedRequests(tabId);
   if (changeInfo.status === "complete" && tab.url && isUsableVertexTabUrl(tab.url)) {
     void (async () => {
-      await protectTabFromFreeze(tabId);
       await ensureWebSocketConnected(false);
       await reportTabStatusToBackend();
     })();
@@ -1597,12 +2451,23 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  idleCandidates.delete(tabId);
+  idleRefreshes.delete(tabId);
+  unverifiedIdleSessions.delete(tabId);
+  tabInjections.delete(tabId);
+  releaseDiscardedRequests(tabId);
   runtimeTabMeta.delete(tabId);
-  injectedTabVersions.delete(tabId);
+  verifiedTabBridges.delete(tabId);
   managedTabOrder.delete(tabId);
   pendingManualTabIds.delete(tabId);
   for (const [reqId, tid] of busyRequestsByTab) {
-    if (tid === tabId) busyRequestsByTab.delete(reqId);
+    if (tid !== tabId) continue;
+    const preparation = preparingRequests.get(reqId);
+    if (preparation) preparation.cancelled = true;
+    swReplyReassembly.delete(reqId);
+    swReplyReassembly.delete(`${reqId}:json`);
+    void deliverResultToBackend({ type: "request_error", request_id: reqId, tab_id: tabId,
+      error: "生成回复的 Gemini 工作页已关闭。" }).catch(() => {});
   }
   void (async () => {
     try {
@@ -1615,7 +2480,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   })();
 });
 
-chrome.tabs.onActivated.addListener(() => {
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  const job = idleRefreshes.get(tabId);
+  if (job) job.activated = true;
+  const candidate = idleCandidates.get(tabId);
+  if (candidate) candidate.at = Date.now();
   void reportTabStatusToBackend();
 });
 
@@ -1719,15 +2588,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       if (eventData.type === "driver_ready" || eventData.type === "driver_heartbeat" || eventData.type === "tab_visibility") {
-        if (senderTabId) {
-          await protectTabFromFreeze(senderTabId);
-        }
         await ensureWebSocketConnected(false);
         await reportTabStatusToBackend();
       } else if (eventData.type === "log") {
         const tabPrefix = senderTabId ? `[Tab#${senderTabId}] ` : "";
         await appendLog(eventData.level || "info", tabPrefix + (eventData.message || ""));
         sendWsJson({ ...eventData, message: tabPrefix + (eventData.message || "") });
+      } else if (!eventData.request_id || busyRequestsByTab.get(eventData.request_id) !== senderTabId) {
+        const requestId = eventData.request_id;
+        if (requestId && senderTabId && !cancelledRequestIds.has(requestId) &&
+          !finishedRequestIds.has(requestId) && !localRequestIds().has(requestId)) {
+          cancelLocalRequest(requestId, senderTabId);
+        }
       } else if (eventData.type === "sw_reply_chunk") {
         const rkey = eventData.stream_key || eventData.request_id;
         let entry = swReplyReassembly.get(rkey);
@@ -1828,6 +2700,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (msgType === "GEB_GET_MY_TAKEOVER_STATE") {
+      if (await isDuplicateStandbyActive()) {
+        sendResponse({ ok: true, duplicateStandby: true, state: null });
+        return;
+      }
       const senderTabId = sender && sender.tab && sender.tab.id ? sender.tab.id : message.tabId;
       if (!senderTabId) {
         sendResponse({ ok: false });
@@ -1916,6 +2792,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (msgType === "GEB_POPUP_RECONNECT") {
+      duplicateStandby = false;
+      try {
+        await chrome.storage.session.set({ duplicateStandby: false });
+      } catch (_) {}
       await ensureWebSocketConnected(true);
       sendResponse({ ok: true });
       return;

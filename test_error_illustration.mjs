@@ -8,7 +8,8 @@ for (const filename of ['page-driver.js', 'extension/page-driver.js']) {
   const illustration = picture('https://www.gstatic.com/vertexaisearch/images/error_background.png');
   const generated = picture('data:image/png;base64,aGVsbG8=');
   const previous = picture('data:image/png;base64,b2xk');
-  const images = [illustration, generated, previous];
+  const userUploaded = { ...picture('data:image/png;base64,dXNlcmltZw=='), parentNode: { tagName: 'UCS-USER-QUERY' } };
+  const images = [illustration, generated, previous, userUploaded];
   const fetches = [];
   const sandbox = {
     fetch: async (url) => { fetches.push(url); throw new TypeError('Failed to fetch'); },

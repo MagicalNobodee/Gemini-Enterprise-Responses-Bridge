@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from config import BridgeSettings
 from context_builder import ConversationContextBuilder
+from schemas import ChatMessage
 from server import create_app
 
 
@@ -37,6 +40,92 @@ def _recv_next_meaningful(ws) -> dict:
     if msg.get("type") == "execute_prompt" and msg.get("chunked"):
         msg["prompt"] = "".join(chunks[i] for i in range(msg["total_chunks"]))
     return msg
+
+
+def test_verified_followup_uses_archived_chat_with_partial_or_reserialized_history(tmp_path: Path):
+    db = tmp_path / 'sessions.sqlite3'
+    url = 'https://vertexaisearch.cloud.google.com/u/0/app/cid1/r/session/original'
+    builder = ConversationContextBuilder(archive_path=db)
+    builder.record_completed_turn('old', [('user', 'original image')], 'reply',
+                                  session_url=url, explicit_session_id='thread-A')
+    builder.close()
+    builder = ConversationContextBuilder(archive_path=db)
+    try:
+        latest = ChatMessage(role='user', content='inspect this second image')
+        identity = dict(explicit_session_id='thread-A', strict_session_affinity=True)
+        archived = builder.find_archived_session([latest], **identity)
+        assert archived and archived.session_url == url
+        assert not builder.find_archived_session([latest], tenant_id='other', **identity)
+        assert not builder.find_archived_session([latest], exclude_vertex_session_ids=['original'], **identity)
+        assert not builder.find_archived_session([latest], explicit_session_id='thread-A')
+        builder.restore_archived_to_slot('fresh', archived)
+
+        for history in ([], [ChatMessage(role='user', content='rewritten image marker'),
+                             ChatMessage(role='assistant', content='reply')]):
+            result = builder.build([*history, latest], session_key='fresh', verified_session_id='thread-A')
+            assert result.prompt == latest.content and not result.reset_chat
+            assert len(result.normalized_history) == 3
+            assert result.strategy_used == 'smart_incremental_delta'
+
+        for _ in range(2):
+            assert builder.record_failed_turn('fresh', kind='protocol_error', submitted=True,
+                                              verified_session_id='thread-A')
+        retry = builder.build([latest], session_key='fresh', verified_session_id='thread-A')
+        assert not retry.reset_chat and 'REJECTED without executing' in retry.prompt
+        assert builder.get_session_url('fresh') == url and retry.normalized_history == [
+            ('user', 'original image'), ('assistant', 'reply'), ('user', latest.content),
+        ]
+
+        reset = [ChatMessage(role='user', content='[NEW_CHAT] start over')]
+        assert not builder.find_archived_session(reset, **identity)
+        assert builder.build(reset, session_key='fresh', verified_session_id='thread-A').reset_chat
+    finally:
+        builder.close()
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_verified_followup_recovers_same_url_after_failed_open_empty_page_and_two_interrupts(tmp_path, stream):
+    settings = _make_settings(tmp_path, max_auto_retries=2, request_timeout_seconds=5)
+    url = 'https://vertexaisearch.cloud.google.com/u/0/app/cid1/r/session/kept'
+    home = 'https://vertexaisearch.cloud.google.com/u/0/home'
+    archived = ConversationContextBuilder(archive_path=settings.session_archive_path)
+    archived.record_completed_turn('old', [('user', 'seed')], 'reply', session_url=url, explicit_session_id='thread-A')
+    archived.close()
+    app = create_app(settings)
+    with TestClient(app) as client, client.websocket_connect('/ws/browser?client_id=reentry') as ws, ThreadPoolExecutor(1) as pool:
+        ws.receive_json()
+        ws.send_json(dict(type='tab_status', ready=True, capabilities=['multi_tab', 'open_session'],
+                          tabs=[dict(tab_id=11, tab_url=home, ready=True)]))
+        ws.receive_json()
+        for failure in ('open', 'empty', None):
+            future = pool.submit(client.post, '/v1/responses', headers={'x-thread-id': 'thread-A'},
+                                 json={'model': 'gemini-4-carbon', 'input': 'follow up', 'stream': stream})
+            nav = _recv_next_meaningful(ws)
+            assert (nav['type'], nav['session_url']) == ('open_session', url)
+            ws.send_json(dict(type='open_session_result', open_id=nav['open_id'], tab_id=11,
+                              ok=failure != 'open', redirected=failure == 'open', tab_url=home if failure == 'open' else url))
+            if failure != 'open':
+                for attempt in range(1 if failure == 'empty' else 3):
+                    cmd = _recv_next_meaningful(ws)
+                    assert cmd['type'] == 'execute_prompt' and cmd['reset_chat'] is False
+                    assert cmd['expected_session_id'] == 'kept' and cmd['require_existing_history']
+                    assert 'follow up' in cmd['prompt'] and 'seed' not in cmd['prompt']
+                    if attempt:
+                        assert 'NOT accepted' in cmd['prompt']
+                    event = dict(request_id=cmd['request_id'], tab_id=11, tab_url=url)
+                    if failure == 'empty':
+                        event.update(type='request_error', submitted=False, error='ERR_EMPTY_SESSION_FOR_DELTA')
+                    elif attempt < 2:
+                        event.update(type='request_error', submitted=True, error='browser disconnected mid-reply')
+                    else:
+                        event.update(type='request_complete', reply='recovered')
+                    ws.send_json(event)
+            response = future.result(timeout=6)
+            if failure:
+                assert '稍后重试' in response.text
+            else:
+                assert 'recovered' in response.text
+            assert app.state.context_builder._archive.get_by_explicit_session_id('thread-A').session_url == url
 
 
 def test_evicting_stale_seat_preserves_newer_thread_archive(tmp_path: Path):
@@ -1036,3 +1125,252 @@ def test_responses_compact_token_handoff_and_legacy_archive_cleanup(tmp_path: Pa
         assert app2.state.context_builder._archive.get_by_vertex_session_id("vsid-legacy-cmp-699") is None
         s699 = client_leg.get("/api/status").json()["context_monitor"]["slots"][0]
         assert s699["turn_count"] == 0 and s699["session_title"] == ""
+
+
+def test_empty_session_delta_guard_auto_rebuilds_packed_context_and_preserves_archive_on_transient_miss(
+    tmp_path: Path,
+):
+    app = create_app(_make_settings(tmp_path, max_parallel_tabs=1, auto_spawn_tabs=False))
+    url_orig = "https://vertexaisearch.cloud.google.com/u/0/app/cid1/r/session/vsid-qiwu-71"
+    url_rebuilt = "https://vertexaisearch.cloud.google.com/u/0/app/cid1/r/session/vsid-qiwu-rebuilt"
+
+    with TestClient(app) as client, client.websocket_connect("/ws/browser?client_id=ext-qiwu") as ws:
+        ws.receive_json()
+        ws.send_json(
+            {
+                "type": "tab_status",
+                "capabilities": ["multi_tab", "reset_tab", "open_session"],
+                "max_parallel_tabs": 1,
+                "tabs": [
+                    {
+                        "tab_id": 701,
+                        "tab_url": "https://vertexaisearch.cloud.google.com/u/0/home",
+                        "ready": True,
+                    }
+                ],
+                "ready": True,
+            }
+        )
+        ws.receive_json()
+
+        # 1) Seed Turn 1 for Music Thread A
+        def w_t1():
+            cmd = _recv_next_meaningful(ws)
+            ws.send_json(
+                {
+                    "type": "request_complete",
+                    "request_id": cmd["request_id"],
+                    "tab_id": 701,
+                    "tab_url": url_orig,
+                    "reply": "已生成 88BPM 伴奏方案",
+                }
+            )
+
+        th1 = threading.Thread(target=w_t1, daemon=True)
+        th1.start()
+        r1 = client.post(
+            "/v1/responses",
+            json={
+                "model": "gemini-4-carbon",
+                "prompt_cache_key": "thread-qiwu",
+                "instructions": "MUSIC_SYSTEM_ANCHOR",
+                "input": "QIWU_SEED_ACCOMPANIMENT_88BPM",
+            },
+        ).json()
+        th1.join(timeout=3)
+        assert r1["status"] == "completed"
+
+        # 2) Suppose Tab 701 stayed on url_orig in memory, but its DOM lost history (e.g. unhydrated shell).
+        #    Turn 2 initially dispatches incremental delta with require_existing_history=True;
+        #    driver aborts before submit with ERR_EMPTY_SESSION_FOR_DELTA;
+        #    server MUST automatically rebuild smart_packed_context (reset_chat=True) and succeed in the same call!
+        dispatched_turn2 = []
+
+        def w_t2_self_heal():
+            cmd_delta = _recv_next_meaningful(ws)
+            dispatched_turn2.append(cmd_delta)
+            ws.send_json(
+                {
+                    "type": "request_error",
+                    "request_id": cmd_delta["request_id"],
+                    "tab_id": 701,
+                    "submitted": False,
+                    "error": "ERR_EMPTY_SESSION_FOR_DELTA: 当前页面未加载历史对话记录，已中止裸发增量消息。",
+                }
+            )
+            cmd_packed = _recv_next_meaningful(ws)
+            dispatched_turn2.append(cmd_packed)
+            ws.send_json(
+                {
+                    "type": "request_complete",
+                    "request_id": cmd_packed["request_id"],
+                    "tab_id": 701,
+                    "tab_url": url_rebuilt,
+                    "reply": "已结合 88BPM 伴奏写好人声旋律与说唱段落",
+                }
+            )
+
+        th2 = threading.Thread(target=w_t2_self_heal, daemon=True)
+        th2.start()
+        r2 = client.post(
+            "/v1/responses",
+            json={
+                "model": "gemini-4-carbon",
+                "previous_response_id": r1["id"],
+                "instructions": "MUSIC_SYSTEM_ANCHOR",
+                "input": "QIWU_WRITE_VOCALS_NOW",
+            },
+        ).json()
+        th2.join(timeout=3)
+        assert r2["status"] == "completed"
+        assert len(dispatched_turn2) == 2
+        assert dispatched_turn2[0]["reset_chat"] is False
+        assert dispatched_turn2[0].get("require_existing_history") is True
+        assert dispatched_turn2[0].get("expected_session_id") == "vsid-qiwu-71"
+        assert "QIWU_SEED_ACCOMPANIMENT_88BPM" not in dispatched_turn2[0]["prompt"]
+
+        assert dispatched_turn2[1]["reset_chat"] is True
+        assert not dispatched_turn2[1].get("require_existing_history")
+        assert "MUSIC_SYSTEM_ANCHOR" in dispatched_turn2[1]["prompt"]
+        assert "QIWU_SEED_ACCOMPANIMENT_88BPM" in dispatched_turn2[1]["prompt"]
+        assert "已生成 88BPM 伴奏方案" in dispatched_turn2[1]["prompt"]
+        assert "QIWU_WRITE_VOCALS_NOW" in dispatched_turn2[1]["prompt"]
+
+        # 3) Evict thread-qiwu via another task, then verify transient open_session timeout
+        #    does NOT wipe SQLite archive if the fallback turn itself fails before completing!
+        def w_other():
+            cmd = _recv_next_meaningful(ws)
+            ws.send_json(
+                {
+                    "type": "request_complete",
+                    "request_id": cmd["request_id"],
+                    "tab_id": 701,
+                    "tab_url": "https://vertexaisearch.cloud.google.com/u/0/app/cid1/r/session/vsid-other-99",
+                    "reply": "other-done",
+                }
+            )
+
+        th_other = threading.Thread(target=w_other, daemon=True)
+        th_other.start()
+        assert (
+            client.post(
+                "/v1/responses",
+                json={"model": "gemini-4-carbon", "prompt_cache_key": "thread-other", "input": "OTHER_TASK"},
+            ).json()["status"]
+            == "completed"
+        )
+        th_other.join(timeout=3)
+
+        def w_transient_fail():
+            nav = _recv_next_meaningful(ws)
+            assert nav["type"] == "open_session"
+            assert nav.get("require_history") is True
+            ws.send_json(
+                {
+                    "type": "open_session_result",
+                    "open_id": nav["open_id"],
+                    "ok": False,
+                    "empty_history": True,
+                    "redirected": False,
+                    "tab_id": 701,
+                    "tab_url": "https://vertexaisearch.cloud.google.com/u/0/home",
+                    "error": "历史会话页面未加载出任何历史对话记录",
+                }
+            )
+            cmd = _recv_next_meaningful(ws)
+            assert cmd["reset_chat"] is True
+            assert "QIWU_SEED_ACCOMPANIMENT_88BPM" in cmd["prompt"]
+            ws.send_json(
+                {
+                    "type": "request_error",
+                    "request_id": cmd["request_id"],
+                    "tab_id": 701,
+                    "submitted": False,
+                    "error": "temporary network drop",
+                }
+            )
+
+        th_tf = threading.Thread(target=w_transient_fail, daemon=True)
+        th_tf.start()
+        r3_resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "gemini-4-carbon",
+                "previous_response_id": r2["id"],
+                "instructions": "MUSIC_SYSTEM_ANCHOR",
+                "input": "QIWU_TURN_3_ADJUST_MIX",
+            },
+        )
+        th_tf.join(timeout=3)
+        assert r3_resp.status_code >= 500
+        assert "error" in r3_resp.json()
+        preserved_rec = app.state.context_builder._archive.get_by_explicit_session_id("thread-qiwu")
+        assert preserved_rec is not None
+        assert preserved_rec.vertex_session_id == "vsid-qiwu-rebuilt"
+
+        # 4) Streaming SSE path: open_session succeeds, then if DOM turns out empty before submit,
+        #    streaming /v1/responses transparently rebuilds packed context and completes without dropping SSE!
+        stream_cmds = []
+
+        def w_stream_self_heal():
+            nav = _recv_next_meaningful(ws)
+            assert nav["type"] == "open_session"
+            ws.send_json(
+                {
+                    "type": "open_session_result",
+                    "open_id": nav["open_id"],
+                    "ok": True,
+                    "tab_id": 701,
+                    "tab_url": url_rebuilt,
+                }
+            )
+            cmd1 = _recv_next_meaningful(ws)
+            stream_cmds.append(cmd1)
+            ws.send_json(
+                {
+                    "type": "request_error",
+                    "request_id": cmd1["request_id"],
+                    "tab_id": 701,
+                    "submitted": False,
+                    "error": "ERR_EMPTY_SESSION_FOR_DELTA: 当前页面未加载历史对话记录，已中止裸发增量消息。",
+                }
+            )
+            cmd2 = _recv_next_meaningful(ws)
+            stream_cmds.append(cmd2)
+            ws.send_json(
+                {
+                    "type": "stream_chunk",
+                    "request_id": cmd2["request_id"],
+                    "tab_id": 701,
+                    "delta": "已将伴奏 Track 2 衰减 3dB",
+                }
+            )
+            ws.send_json(
+                {
+                    "type": "request_complete",
+                    "request_id": cmd2["request_id"],
+                    "tab_id": 701,
+                    "tab_url": "https://vertexaisearch.cloud.google.com/u/0/app/cid1/r/session/vsid-qiwu-stream-ok",
+                    "reply": "已将伴奏 Track 2 衰减 3dB",
+                }
+            )
+
+        th_s = threading.Thread(target=w_stream_self_heal, daemon=True)
+        th_s.start()
+        r3_stream = client.post(
+            "/v1/responses",
+            json={
+                "model": "gemini-4-carbon",
+                "stream": True,
+                "previous_response_id": r2["id"],
+                "instructions": "MUSIC_SYSTEM_ANCHOR",
+                "input": "QIWU_TURN_3_ADJUST_MIX",
+            },
+        )
+        th_s.join(timeout=3)
+        assert r3_stream.status_code == 200
+        assert "已将伴奏 Track 2 衰减 3dB" in r3_stream.text
+        assert "response.completed" in r3_stream.text
+        assert len(stream_cmds) == 2
+        assert stream_cmds[0]["reset_chat"] is False and stream_cmds[0].get("require_existing_history") is True
+        assert stream_cmds[1]["reset_chat"] is True and "QIWU_SEED_ACCOMPANIMENT_88BPM" in stream_cmds[1]["prompt"]

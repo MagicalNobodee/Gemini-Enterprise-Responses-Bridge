@@ -86,6 +86,7 @@ class BridgeSettings:
     request_timeout_seconds: float = 600.0
     queue_timeout_seconds: float = 300.0
     auto_reset_new_chat: bool = True
+    max_auto_retries: int = 2
     max_parallel_tabs: int = 10
     auto_spawn_tabs: bool = True
     session_affinity_ttl_seconds: float = 300.0
@@ -144,6 +145,7 @@ class BridgeSettings:
             request_timeout_seconds=_env_float("BRIDGE_REQUEST_TIMEOUT", 600.0),
             queue_timeout_seconds=_env_float("BRIDGE_QUEUE_TIMEOUT", 300.0),
             auto_reset_new_chat=_env_bool("BRIDGE_AUTO_RESET_NEW_CHAT", True),
+            max_auto_retries=max(0, min(5, _env_int("BRIDGE_MAX_AUTO_RETRIES", 2))),
             max_parallel_tabs=max(1, min(200, _env_int("BRIDGE_MAX_PARALLEL_TABS", 10))),
             auto_spawn_tabs=_env_bool("BRIDGE_AUTO_SPAWN_TABS", True),
             session_affinity_ttl_seconds=max(

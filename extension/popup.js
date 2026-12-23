@@ -144,6 +144,11 @@ function friendlyModelName(raw) {
   if (!s) return "Carbon (默认)";
   if (s.includes("carbon")) return "Carbon";
   if (s.includes("argon")) return "Argon";
+  for (const name of ["Helium", "Neon", "Hydrogen"]) {
+    if (s.includes(name.toLowerCase())) return name;
+  }
+  const versioned = s.match(/(\d+\.\d+)[\s_-]*(flash|pro)\b/);
+  if (versioned) return versioned[1] + (versioned[2] === "flash" ? " Flash" : " Pro");
   if (s.includes("3.1") || s.includes("pro")) return "3.1 Pro";
   if (s.includes("flash")) return "3.8 Flash";
   return raw;

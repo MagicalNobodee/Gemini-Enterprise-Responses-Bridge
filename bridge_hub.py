@@ -19,6 +19,11 @@ from context_builder import extract_vertex_session_id
 
 logger = logging.getLogger("gemini_bridge.hub")
 
+# Opening an archive includes browser navigation, page verification and, for a
+# confirmed invalid session, navigation away from the failed page.
+_ARCHIVE_NAVIGATION_TIMEOUT = 60.0
+_WS_RECONNECT_GRACE = 10.0
+
 
 class BridgeUnavailableError(RuntimeError):
     """Raised when no active Gemini Enterprise browser client is connected."""
@@ -30,6 +35,10 @@ class BridgeTimeoutError(TimeoutError):
 
 class BridgeExecutionError(RuntimeError):
     """Raised when the browser driver reports an execution failure."""
+
+
+class BridgeConnectionLostError(BridgeExecutionError):
+    """The original browser request may have been submitted, so delivery cannot be retried."""
 
 
 class _DynamicParallelLimiter:
@@ -108,6 +117,9 @@ class WorkerSlot:
     waiting_count: int = 0
     last_dispatch_submitted: bool = False
     last_dispatch_tab_reset: bool = False
+    last_open_session_redirected: bool = False
+    last_open_session_error: str = ""
+    last_spawn_session_restored: Optional[bool] = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     seat_index: Optional[int] = None
 
@@ -136,11 +148,19 @@ class WorkerSlot:
         }
 
 
+CANONICAL_MAC_EXTENSION_ID = "eafnfpajjmbhofphbdmbnoaddllhkbfd"
+LEGACY_SYMLINK_EXTENSION_ID = "nohbjjjhackdpmccbhedacgpnkpcjeib"
+
+
 @dataclass
 class BrowserClientState:
     client_id: str
     transport: str  # "websocket" | "http_poll"
     websocket: Optional[WebSocket] = None
+    extension_id: str = ""
+    worker_id: str = ""
+    disconnect_timer: Optional[asyncio.TimerHandle] = None
+    superseded_by: Optional[str] = None
     connected_at: float = field(default_factory=time.time)
     last_seen_at: float = field(default_factory=time.time)
     user_agent: str = ""
@@ -166,9 +186,10 @@ class BrowserClientState:
         return (ts - self.last_seen_at) <= 45.0
 
     def to_public_dict(self) -> Dict[str, Any]:
-        return {
+        data: Dict[str, Any] = {
             "client_id": self.client_id,
             "transport": self.transport,
+            "extension_id": self.extension_id,
             "connected_at": int(self.connected_at),
             "last_seen_at": int(self.last_seen_at),
             "tab_id": self.tab_id,
@@ -180,8 +201,12 @@ class BrowserClientState:
             "active_model": self.active_model,
             "completed_requests": self.completed_requests,
             "capabilities": sorted(self.capabilities),
+            "supports_stream_resume": bool(self.worker_id),
             "max_parallel_tabs": self.client_max_parallel_tabs,
         }
+        if self.superseded_by:
+            data["superseded_by"] = self.superseded_by
+        return data
 
 
 @dataclass
@@ -201,6 +226,8 @@ class InFlightRequest:
     expected_reply_chunks: int = 0
     submitted: bool = False
     tab_reset: bool = False
+    request_event_seq: int = 0
+    terminal_received: bool = False
 
 
 PROMPT_CHUNK_THRESHOLD = 32768
@@ -217,6 +244,7 @@ class BrowserBridgeHub:
         max_parallel_tabs: int = 10,
         auto_spawn_tabs: bool = True,
         session_affinity_ttl_seconds: float = 300.0,
+        startup_grace_seconds: float = 0.0,
     ) -> None:
         self.include_citations = include_citations
         self.callback_base_url = callback_base_url.rstrip("/")
@@ -224,6 +252,7 @@ class BrowserBridgeHub:
         self.max_parallel_tabs = 10 if parsed_cap <= 0 else min(200, parsed_cap)
         self.auto_spawn_tabs = auto_spawn_tabs
         self.session_affinity_ttl_seconds = max(0.0, session_affinity_ttl_seconds)
+        self._startup_grace_until = time.monotonic() + max(0.0, float(startup_grace_seconds))
 
         self._clients: Dict[str, BrowserClientState] = {}
         self._slots: Dict[str, WorkerSlot] = {}
@@ -232,6 +261,7 @@ class BrowserBridgeHub:
         self._pending_spawns: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
         self._pending_resets: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
         self._pending_opens: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
+        self._pending_cancels: Dict[str, Tuple[str, asyncio.Future[Dict[str, Any]]]] = {}
         self._routing_lock = asyncio.Lock()
         self._thread_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._parallel_limit = _DynamicParallelLimiter(self._effective_global_tab_cap)
@@ -477,7 +507,12 @@ class BrowserBridgeHub:
         ready_slots: List[WorkerSlot] = []
         for slot in list(self._slots.values()):
             client = self._clients.get(slot.client_id)
-            if client is not None and client.is_alive(now) and slot.tab_ready:
+            if (
+                client is not None
+                and client.is_alive(now)
+                and not client.superseded_by
+                and slot.tab_ready
+            ):
                 ready_slots.append(slot)
         ready_slots.sort(
             key=lambda s: (
@@ -511,13 +546,31 @@ class BrowserBridgeHub:
     # Client registration & lifecycle
     # ------------------------------------------------------------------
 
-    async def register_websocket(self, websocket: WebSocket, client_id: Optional[str] = None) -> BrowserClientState:
+    async def register_websocket(
+        self,
+        websocket: WebSocket,
+        client_id: Optional[str] = None,
+        extension_id: str = "",
+        worker_id: str = "",
+    ) -> BrowserClientState:
         cid = client_id or f"ws-{uuid.uuid4().hex[:8]}"
         prev = self._clients.get(cid)
-        state = BrowserClientState(
+        eff_ext_id = str(extension_id or (prev.extension_id if prev else "") or "").strip()
+        previous_socket = prev.websocket if prev else None
+        same_worker = bool(
+            prev and worker_id and prev.worker_id == worker_id and prev.extension_id == eff_ext_id
+        )
+        if prev and prev.disconnect_timer:
+            prev.disconnect_timer.cancel()
+            prev.disconnect_timer = None
+        if prev and (prev.worker_id or worker_id) and not same_worker:
+            self._fail_client_requests(cid, "worker_restarted")
+        state = prev if same_worker else BrowserClientState(
             client_id=cid,
             transport="websocket",
             websocket=websocket,
+            extension_id=eff_ext_id,
+            worker_id=worker_id,
             tab_id=prev.tab_id if prev else None,
             tab_url=prev.tab_url if prev else "",
             tab_title=prev.tab_title if prev else "",
@@ -525,26 +578,30 @@ class BrowserBridgeHub:
             driver_mode=prev.driver_mode if prev else "auto",
             captured_rpc=prev.captured_rpc if prev else False,
             active_model=prev.active_model if prev else "",
+            completed_requests=prev.completed_requests if prev else 0,
             capabilities=set(prev.capabilities) if prev else set(),
             client_max_parallel_tabs=prev.client_max_parallel_tabs if prev else None,
         )
+        state.websocket = websocket
+        state.last_seen_at = time.time()
         self._clients[cid] = state
-        if prev is not None and prev.websocket is not None and prev.websocket is not websocket:
-            try:
-                await prev.websocket.close(code=1000)
-            except Exception:
-                pass
         self.add_log("info", f"Extension WebSocket connected ({cid})", cid)
-        await self._safe_ws_send(
-            state,
-            {
-                "type": "welcome",
-                "client_id": cid,
-                "server_time": int(time.time()),
-                "max_parallel_tabs": self.max_parallel_tabs,
-                "auto_spawn_tabs": self.auto_spawn_tabs,
-            },
-        )
+        welcome = {
+            "type": "welcome",
+            "client_id": cid,
+            "server_time": int(time.time()),
+            "max_parallel_tabs": self.max_parallel_tabs,
+            "auto_spawn_tabs": self.auto_spawn_tabs,
+        }
+        if worker_id:
+            welcome["resume_request_ids"] = [
+                rid for rid, request in self._pending.items()
+                if same_worker and request.client_id == cid and not request.terminal_received
+            ]
+        await self._safe_ws_send(state, welcome)
+        if previous_socket is not None and previous_socket is not websocket:
+            with contextlib.suppress(Exception):
+                await previous_socket.close(code=1000)
         return state
 
     def unregister_client(
@@ -559,6 +616,9 @@ class BrowserBridgeHub:
             return
         if websocket is not None and existing.transport == "websocket" and existing.websocket is not websocket:
             return
+        if existing.disconnect_timer:
+            existing.disconnect_timer.cancel()
+            existing.disconnect_timer = None
         should_drop_slots = drop_slots if drop_slots is not None else (existing.transport != "websocket")
         if should_drop_slots:
             state = self._clients.pop(client_id, None)
@@ -574,14 +634,38 @@ class BrowserBridgeHub:
             existing.last_seen_at = time.time()
             self.add_log("warn", f"Browser client {client_id} socket closed ({reason}); preserving slot affinity", client_id)
 
-        for req_id, inflight in list(self._pending.items()):
-            if inflight.client_id == client_id:
-                inflight.events.put_nowait(
-                    {
-                        "type": "error",
-                        "message": f"浏览器桥接连接在生成过程中断开 ({reason})，请确认页面未关闭。",
-                    }
-                )
+        if not should_drop_slots and existing.worker_id and reason in {"ws_closed", "ws_send_failed"}:
+            existing.disconnect_timer = asyncio.get_running_loop().call_later(
+                _WS_RECONNECT_GRACE, self._expire_websocket_reconnect, existing, reason
+            )
+        else:
+            self._fail_client_requests(client_id, reason)
+
+        for cid_cancel, (owner_cid, fut) in list(self._pending_cancels.items()):
+            if owner_cid == client_id:
+                if not fut.done():
+                    fut.set_result({"ok": False, "disconnected": True})
+                self._pending_cancels.pop(cid_cancel, None)
+
+    def _expire_websocket_reconnect(self, client: BrowserClientState, reason: str) -> None:
+        client.disconnect_timer = None
+        if self._clients.get(client.client_id) is client and client.websocket is None:
+            self._fail_client_requests(client.client_id, reason)
+
+    def _lose_browser_request(self, request: InFlightRequest, reason: str) -> None:
+        if request.terminal_received:
+            return
+        request.terminal_received = True
+        self._total_errors += 1
+        request.events.put_nowait({
+            "type": "connection_lost",
+            "message": f"浏览器桥接连接在生成过程中断开 ({reason})，无法继续接收原回复。",
+        })
+
+    def _fail_client_requests(self, client_id: str, reason: str) -> None:
+        for req_id, request in list(self._pending.items()):
+            if request.client_id == client_id and not request.terminal_received:
+                self._lose_browser_request(request, reason)
                 self._pending.pop(req_id, None)
 
     def register_http_client(
@@ -660,11 +744,131 @@ class BrowserBridgeHub:
             elif state.transport == "websocket" and state.websocket is None and (now - state.last_seen_at) > 86400.0:
                 self.unregister_client(cid, reason="ws_dormant_expired", drop_slots=True)
 
+    def _client_reported_tab_ids(self, client_id: str) -> Set[int]:
+        tids: Set[int] = {
+            int(s.tab_id)
+            for s in self._slots.values()
+            if s.client_id == client_id and s.tab_id is not None and int(s.tab_id) > 0
+        }
+        st = self._clients.get(client_id)
+        if st is not None and st.tab_id is not None and int(st.tab_id) > 0:
+            tids.add(int(st.tab_id))
+        return tids
+
+    def _duplicate_client_priority(self, client: BrowserClientState) -> tuple:
+        ext_pref = 0
+        if client.extension_id == CANONICAL_MAC_EXTENSION_ID:
+            ext_pref = 2
+        elif client.extension_id == LEGACY_SYMLINK_EXTENSION_ID:
+            ext_pref = -2
+        has_inflight = any(p.client_id == client.client_id for p in self._pending.values())
+        return (
+            1 if has_inflight else 0,
+            ext_pref,
+            1 if client.extension_id else 0,
+            client.completed_requests,
+            -client.connected_at,
+        )
+
+    def _find_superseding_winner(
+        self,
+        candidate_id: str,
+        reported_tab_ids: Set[int],
+    ) -> Optional[BrowserClientState]:
+        cand = self._clients.get(candidate_id)
+        if cand is None or cand.transport != "websocket" or not reported_tab_ids:
+            return None
+        now = time.time()
+        for other_id, other in list(self._clients.items()):
+            if other_id == candidate_id or other.transport != "websocket" or not other.is_alive(now):
+                continue
+            if not (cand.extension_id or other.extension_id):
+                continue
+            if cand.extension_id and other.extension_id and cand.extension_id == other.extension_id:
+                continue
+            other_tids = self._client_reported_tab_ids(other_id)
+            overlap = reported_tab_ids & other_tids
+            if not overlap:
+                continue
+            if self._duplicate_client_priority(cand) < self._duplicate_client_priority(other):
+                return other
+        if cand.superseded_by:
+            old_primary = self._clients.get(cand.superseded_by)
+            if old_primary is None or not old_primary.is_alive(now):
+                cand.superseded_by = None
+            else:
+                return old_primary
+        return None
+
+    async def _demote_superseded_peers(
+        self,
+        winner_id: str,
+        reported_tab_ids: Set[int],
+    ) -> None:
+        winner = self._clients.get(winner_id)
+        if winner is None or winner.transport != "websocket" or not reported_tab_ids:
+            return
+        now = time.time()
+        for other_id, other in list(self._clients.items()):
+            if other_id == winner_id or other.transport != "websocket" or not other.is_alive(now):
+                continue
+            if not (winner.extension_id or other.extension_id):
+                continue
+            if winner.extension_id and other.extension_id and winner.extension_id == other.extension_id:
+                continue
+            other_tids = self._client_reported_tab_ids(other_id)
+            overlap = reported_tab_ids & other_tids
+            if overlap and self._duplicate_client_priority(winner) >= self._duplicate_client_priority(other):
+                await self._demote_duplicate_client(other, winner, overlap)
+
+    async def _demote_duplicate_client(
+        self,
+        loser: BrowserClientState,
+        winner: BrowserClientState,
+        overlap_tids: Set[int],
+    ) -> None:
+        already_superseded = loser.superseded_by == winner.client_id
+        loser.superseded_by = winner.client_id
+        loser.tab_ready = False
+        winner.superseded_by = None
+        for skey, slot in list(self._slots.items()):
+            if slot.client_id != loser.client_id:
+                continue
+            winner_skey = make_slot_key(winner.client_id, slot.tab_id)
+            winner_slot = self._slots.get(winner_skey)
+            if slot.pinned_session_id and winner_slot is not None and not winner_slot.pinned_session_id:
+                winner_slot.pinned_session_id = slot.pinned_session_id
+                winner_slot.owner_tenant_id = slot.owner_tenant_id
+                self._session_affinity[slot.pinned_session_id] = winner_skey
+            if not slot.is_busy:
+                self._remove_slot(skey, reason="duplicate_extension_pruned")
+        if not already_superseded:
+            self.add_log(
+                "warn",
+                f"检测到同一浏览器重复安装的扩展客户端 {loser.client_id} (ext={loser.extension_id or 'unknown'}) "
+                f"与主客户端 {winner.client_id} 重叠 {len(overlap_tids)} 个标签页，已自动去重并通知停用。",
+                loser.client_id,
+            )
+        if loser.websocket is not None:
+            await self._safe_ws_send(
+                loser,
+                {
+                    "type": "duplicate_extension_detected",
+                    "primary_client_id": winner.client_id,
+                    "primary_extension_id": winner.extension_id,
+                    "reason": "same_browser_duplicate_extension",
+                },
+            )
+
     def select_active_client(self) -> Optional[BrowserClientState]:
         """Return the primary healthy connected browser client."""
         self._prune_stale_http_clients()
         now = time.time()
-        alive = [c for c in self._clients.values() if c.is_alive(now) and c.tab_ready]
+        alive = [
+            c
+            for c in self._clients.values()
+            if c.is_alive(now) and not c.superseded_by and c.tab_ready
+        ]
         if not alive:
             return None
 
@@ -682,6 +886,18 @@ class BrowserBridgeHub:
     def has_ready_client(self) -> bool:
         return len(self._get_alive_ready_slots()) > 0 or self.select_active_client() is not None
 
+    async def wait_for_ready_client(self, timeout: float = _WS_RECONNECT_GRACE) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not self.has_ready_client():
+            remaining = deadline - loop.time()
+            in_startup_grace = time.monotonic() < self._startup_grace_until
+            has_reconnecting_client = any(c.disconnect_timer for c in self._clients.values())
+            if remaining <= 0 or (not in_startup_grace and not has_reconnecting_client):
+                return False
+            await asyncio.sleep(min(0.1, remaining))
+        return True
+
     def effective_pool_capacity(self) -> int:
         """Return max parallel browser slots available right now (accounting for auto-spawn when supported)."""
         slots = self._get_alive_ready_slots()
@@ -691,7 +907,10 @@ class BrowserBridgeHub:
         eff_max = self._effective_client_tab_cap(active) if active is not None else self.max_parallel_tabs
         now = time.time()
         can_spawn = self.auto_spawn_tabs and any(
-            c.transport == "websocket" and c.is_alive(now) and "spawn_tab" in c.capabilities
+            c.transport == "websocket"
+            and c.is_alive(now)
+            and not c.superseded_by
+            and "spawn_tab" in c.capabilities
             for c in self._clients.values()
         )
         live_count = len(slots) if slots else (1 if active is not None else 0)
@@ -702,7 +921,9 @@ class BrowserBridgeHub:
     def status_snapshot(self) -> Dict[str, Any]:
         self._prune_stale_http_clients()
         now = time.time()
-        alive_clients = [c for c in self._clients.values() if c.is_alive(now)]
+        alive_clients = [
+            c for c in self._clients.values() if c.is_alive(now) and not c.superseded_by
+        ]
         clients = [c.to_public_dict() for c in alive_clients]
         slots = self._get_alive_ready_slots()
         active = self.select_active_client()
@@ -750,6 +971,27 @@ class BrowserBridgeHub:
     # Incoming browser messages (WebSocket & HTTP bridge unified handler)
     # ------------------------------------------------------------------
 
+    async def handle_websocket_event(self, state: BrowserClientState, websocket: WebSocket, data: Dict[str, Any]) -> None:
+        if self._clients.get(state.client_id) is not state or state.websocket is not websocket:
+            return
+        seq = data.get("request_event_seq")
+        if state.worker_id and type(seq) is int and seq > 0:
+            req_id = str(data.get("request_id") or "")
+            request = self._pending.get(req_id)
+            if request and request.client_id != state.client_id:
+                return
+            if request and not request.terminal_received and seq > request.request_event_seq:
+                if seq != request.request_event_seq + 1:
+                    self._lose_browser_request(request, "reply_sequence_gap")
+                else:
+                    await self.handle_browser_event(state.client_id, data)
+                    request.request_event_seq = seq
+            packet = {"type": "request_event_ack", "request_id": req_id, "request_event_seq": seq}
+        else:
+            packet = await self.handle_browser_event(state.client_id, data)
+        if packet is not None and state.websocket is websocket:
+            await self._safe_ws_send(state, packet)
+
     async def handle_browser_event(self, client_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         state = self._clients.get(client_id)
         if state is not None:
@@ -778,11 +1020,22 @@ class BrowserBridgeHub:
                 fut.set_result(data)
             return None
 
+        if msg_type == "cancel_request_ack":
+            cancel_id = str(data.get("cancel_id") or "")
+            entry = self._pending_cancels.get(cancel_id)
+            if entry is not None:
+                _, fut = entry
+                if not fut.done():
+                    fut.set_result(data)
+            return None
+
         if msg_type in {"reload_extension_ack", "set_max_parallel_tabs_ack"}:
             return None
 
         if msg_type in {"hello", "tab_status", "heartbeat"}:
             if state is not None:
+                if data.get("extension_id"):
+                    state.extension_id = str(data.get("extension_id") or "").strip()
                 if isinstance(data.get("capabilities"), list):
                     state.capabilities = {str(x) for x in data["capabilities"] if x}
                 if data.get("max_parallel_tabs") is not None:
@@ -798,6 +1051,34 @@ class BrowserBridgeHub:
                     state.driver_mode = str(data.get("driver_mode"))
                 if data.get("user_agent"):
                     state.user_agent = str(data.get("user_agent"))
+
+                incoming_tids: Set[int] = set()
+                if isinstance(data.get("tabs"), list):
+                    for item in data["tabs"]:
+                        if isinstance(item, dict):
+                            raw_tid = item.get("tab_id") if item.get("tab_id") is not None else item.get("id")
+                            if raw_tid is not None:
+                                try:
+                                    if int(raw_tid) > 0:
+                                        incoming_tids.add(int(raw_tid))
+                                except (TypeError, ValueError):
+                                    pass
+                elif data.get("tab_id") is not None:
+                    try:
+                        if int(data["tab_id"]) > 0:
+                            incoming_tids.add(int(data["tab_id"]))
+                    except (TypeError, ValueError):
+                        pass
+
+                primary_winner = self._find_superseding_winner(client_id, incoming_tids)
+                if primary_winner is not None:
+                    await self._demote_duplicate_client(state, primary_winner, incoming_tids)
+                    return {
+                        "type": "duplicate_extension_detected",
+                        "primary_client_id": primary_winner.client_id,
+                        "primary_extension_id": primary_winner.extension_id,
+                        "reason": "same_browser_duplicate_extension",
+                    }
 
                 if isinstance(data.get("tabs"), list):
                     self._sync_client_tabs(client_id, data["tabs"])
@@ -828,6 +1109,8 @@ class BrowserBridgeHub:
                     else:
                         self._sync_client_tabs(client_id, [])
 
+                await self._demote_superseded_peers(client_id, incoming_tids)
+
             if msg_type == "heartbeat":
                 resp: Dict[str, Any] = {"type": "pong", "server_time": int(time.time())}
                 if state is not None and "session_busy_sync" in state.capabilities:
@@ -856,6 +1139,8 @@ class BrowserBridgeHub:
 
         if inflight.client_id != client_id:
             return None
+        if inflight.terminal_received:
+            return None
         if data.get("tab_id") is not None:
             try:
                 if int(data["tab_id"]) != inflight.tab_id:
@@ -869,14 +1154,19 @@ class BrowserBridgeHub:
         if msg_type == "request_ack":
             return None
 
+        if msg_type == "request_lost":
+            self._lose_browser_request(inflight, "worker_request_lost")
+            return None
+
         if msg_type == "request_progress":
             dom_len = int(data.get("dom_len") or 0)
             net_len = int(data.get("net_len") or 0)
+            submitted_flag = data.get("submitted") is True
             if data.get("tab_reset"):
                 inflight.tab_reset = True
                 if slot_obj is not None:
                     slot_obj.last_dispatch_tab_reset = True
-            if data.get("submitted") is True or dom_len > 0 or net_len > 0:
+            if submitted_flag or dom_len > 0 or net_len > 0:
                 inflight.submitted = True
                 if slot_obj is not None:
                     slot_obj.last_dispatch_submitted = True
@@ -884,6 +1174,7 @@ class BrowserBridgeHub:
                 {
                     "type": "progress",
                     "generating": bool(data.get("generating", True)),
+                    "submitted": submitted_flag,
                     "dom_len": dom_len,
                     "net_len": net_len,
                 }
@@ -912,21 +1203,25 @@ class BrowserBridgeHub:
             return None
 
         if msg_type == "request_error":
+            inflight.terminal_received = True
+            err_msg = str(data.get("error") or data.get("message") or "浏览器页面执行失败")
             if data.get("tab_reset"):
                 inflight.tab_reset = True
                 if slot_obj is not None:
                     slot_obj.last_dispatch_tab_reset = True
-            if not (data.get("submitted") is False and not inflight.submitted):
+            if "ERR_GEMINI_SUBMISSION_UNCERTAIN" in err_msg or not (
+                data.get("submitted") is False and not inflight.submitted
+            ):
                 inflight.submitted = True
                 if slot_obj is not None:
                     slot_obj.last_dispatch_submitted = True
-            err_msg = str(data.get("error") or data.get("message") or "浏览器页面执行失败")
             self._total_errors += 1
             self.add_log("error", f"Request {req_id[:8]} error: {err_msg}", client_id)
             await inflight.events.put({"type": "error", "message": err_msg})
             return None
 
         if msg_type == "request_complete" or "reply" in data:
+            inflight.terminal_received = True
             inflight.submitted = True
             if slot_obj is not None:
                 slot_obj.last_dispatch_submitted = True
@@ -991,7 +1286,9 @@ class BrowserBridgeHub:
     def _effective_global_tab_cap(self) -> int:
         now = time.time()
         explicit_clients = [
-            c for c in self._clients.values() if c.is_alive(now) and c.client_max_parallel_tabs is not None
+            c
+            for c in self._clients.values()
+            if c.is_alive(now) and not c.superseded_by and c.client_max_parallel_tabs is not None
         ]
         if explicit_clients:
             return sum(self._effective_client_tab_cap(c) for c in explicit_clients)
@@ -1012,6 +1309,7 @@ class BrowserBridgeHub:
             if (
                 client.transport != "websocket"
                 or not client.is_alive(now)
+                or client.superseded_by
                 or "spawn_tab" not in client.capabilities
             ):
                 continue
@@ -1050,7 +1348,7 @@ class BrowserBridgeHub:
         try:
             if not await self._safe_ws_send(client, payload):
                 return None
-            res = await asyncio.wait_for(fut, timeout=30.0)
+            res = await asyncio.wait_for(fut, timeout=_ARCHIVE_NAVIGATION_TIMEOUT if preserve_session_url else 30.0)
         except asyncio.TimeoutError:
             self.add_log("warn", f"Auto-spawn tab timed out ({spawn_id}); falling back to existing pool", client.client_id)
             return None
@@ -1065,14 +1363,23 @@ class BrowserBridgeHub:
         raw_tid = tab_info.get("tab_id") if tab_info.get("tab_id") is not None else tab_info.get("id")
         if raw_tid is None:
             return None
+        session_restored = tab_info.get("session_restored")
+        fallback_tab_url = (
+            derive_clean_vertex_url(base_url)
+            if (preserve_session_url and session_restored is False)
+            else base_url
+        )
 
         slot = self._upsert_single_slot(
             client_id=client.client_id,
             tab_id=int(raw_tid),
-            tab_url=str(tab_info.get("tab_url") or tab_info.get("url") or base_url),
+            tab_url=str(tab_info.get("tab_url") or tab_info.get("url") or fallback_tab_url),
             tab_title=str(tab_info.get("tab_title") or tab_info.get("title") or "Gemini Enterprise"),
             tab_ready=True,
             active_model=str(tab_info.get("active_model") or ""),
+        )
+        slot.last_spawn_session_restored = (
+            bool(session_restored) if isinstance(session_restored, bool) else None
         )
         self.add_log("info", f"Parallel worker tab #{slot.tab_id} ready ({slot.slot_key})", client.client_id)
         return slot
@@ -1205,14 +1512,15 @@ class BrowserBridgeHub:
         self,
         slot: WorkerSlot,
         session_url: str,
-        timeout: float = 18.0,
+        timeout: float = _ARCHIVE_NAVIGATION_TIMEOUT,
+        require_history: bool = True,
     ) -> bool:
         """Navigate an acquired worker slot directly to an archived `/r/session/<id>` URL and verify it loaded."""
+        slot.last_open_session_redirected = False
+        slot.last_open_session_error = ""
         target_vsid = extract_vertex_session_id(session_url)
         if not target_vsid:
             return False
-        if extract_vertex_session_id(slot.tab_url) == target_vsid:
-            return True
 
         client = self._clients.get(slot.client_id)
         now = time.time()
@@ -1221,9 +1529,17 @@ class BrowserBridgeHub:
             or client.transport != "websocket"
             or not client.is_alive(now)
             or slot.tab_id is None
-            or "open_session" not in client.capabilities
         ):
             return False
+        if "open_session" not in client.capabilities:
+            return extract_vertex_session_id(slot.tab_url) == target_vsid
+        if (
+            extract_vertex_session_id(slot.tab_url) == target_vsid
+            and slot.last_spawn_session_restored is True
+        ):
+            slot.last_spawn_session_restored = None
+            return True
+        slot.last_spawn_session_restored = None
 
         open_id = f"op-{uuid.uuid4().hex[:10]}"
         loop = asyncio.get_running_loop()
@@ -1236,6 +1552,7 @@ class BrowserBridgeHub:
                 "open_id": open_id,
                 "tab_id": slot.tab_id,
                 "session_url": session_url,
+                "require_history": bool(require_history),
             },
         )
         if not sent:
@@ -1247,7 +1564,7 @@ class BrowserBridgeHub:
         except asyncio.TimeoutError:
             self.add_log(
                 "warn",
-                f"切回历史会话超时 ({target_vsid[:12]})，将回退开启新会话",
+                f"切回历史会话超时 ({target_vsid[:12]})",
                 slot.client_id,
             )
             return False
@@ -1255,9 +1572,23 @@ class BrowserBridgeHub:
             self._pending_opens.pop(open_id, None)
 
         if not isinstance(res, dict) or not res.get("ok"):
+            if isinstance(res, dict):
+                slot.last_open_session_error = str(res.get("error") or "")
+                slot.last_open_session_redirected = bool(
+                    res.get("redirected")
+                    or res.get("session_error")
+                    or "重定向" in slot.last_open_session_error
+                    or "不存在" in slot.last_open_session_error
+                )
+                cleaned_url = str(res.get("tab_url") or "").strip()
+                if cleaned_url and not extract_vertex_session_id(cleaned_url):
+                    slot.tab_url = cleaned_url
             return False
         final_url = str(res.get("tab_url") or session_url)
         if extract_vertex_session_id(final_url) != target_vsid:
+            slot.last_open_session_redirected = True
+            if final_url and not extract_vertex_session_id(final_url):
+                slot.tab_url = final_url
             return False
         slot.tab_url = final_url
         if res.get("tab_title"):
@@ -1269,12 +1600,12 @@ class BrowserBridgeHub:
         return True
 
     async def reload_connected_extensions(self) -> Dict[str, Any]:
-        if self._pending:
+        if self._pending or any(s.is_busy or s.lock.locked() or s.waiting_count for s in self._slots.values()):
             raise RuntimeError("当前仍有请求正在执行，请等待空闲后再重载扩展。")
         reloaded: List[str] = []
         for cid, client in list(self._clients.items()):
             if client.transport == "websocket" and client.websocket is not None:
-                if await self._safe_ws_send(client, {"type": "reload_extension"}):
+                if await self._safe_ws_send(client, {"type": "reload_extension", "when_idle": True}):
                     reloaded.append(cid)
         return {"ok": len(reloaded) > 0, "reloaded_clients": reloaded}
 
@@ -1416,6 +1747,8 @@ class BrowserBridgeHub:
         preferred_vsid = "" if is_ephemeral else extract_vertex_session_id(preferred_session_url or "")
         reused_existing_session = False
 
+        remaining = queue_deadline - asyncio.get_running_loop().time()
+        await self.wait_for_ready_client(min(_WS_RECONNECT_GRACE, remaining))
         async with self._routing_lock:
             ready_slots = self._get_alive_ready_slots()
 
@@ -1613,7 +1946,11 @@ class BrowserBridgeHub:
             async with self._routing_lock:
                 if spawned_slot is not None:
                     chosen = spawned_slot
-                    if preferred_vsid and extract_vertex_session_id(chosen.tab_url) == preferred_vsid:
+                    if (
+                        preferred_vsid
+                        and extract_vertex_session_id(chosen.tab_url) == preferred_vsid
+                        and chosen.last_spawn_session_restored is not False
+                    ):
                         reused_existing_session = True
                 else:
                     fallback_slots = self._get_alive_ready_slots()
@@ -1754,169 +2091,217 @@ class BrowserBridgeHub:
         video_generation: bool = False,
         output_images: Optional[List[Dict[str, Any]]] = None,
         output_files: Optional[List[Dict[str, Any]]] = None,
+        require_existing_history: bool = False,
+        expected_session_id: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Execute a prompt on an already-acquired `WorkerSlot` without blocking other slots."""
         self._total_requests += 1
         slot.last_dispatch_submitted = False
         slot.last_dispatch_tab_reset = False
         sanitized_prompt = prompt.replace("\x00", "")
-        req_id = uuid.uuid4().hex
         client = self._clients.get(slot.client_id)
         if client is None or not client.is_alive():
             self._total_errors += 1
             raise BridgeUnavailableError("目标浏览器工作标签页所属连接已断开。")
 
-        slot.in_flight_request_id = req_id
-        completed_normally = False
+        callback_url = (
+            f"{self.callback_base_url}/api/bridge/callback"
+            if self.callback_base_url
+            else ""
+        )
 
-        try:
-            inflight = InFlightRequest(
-                request_id=req_id,
-                client_id=client.client_id,
-                slot_key=slot.slot_key,
-                tab_id=slot.tab_id,
-                prompt=sanitized_prompt,
-                reset_chat=reset_chat,
-                stream=True,
-                target_model=target_model,
-            )
-            self._pending[req_id] = inflight
+        for stale_attempt in range(2):
+            req_id = uuid.uuid4().hex
+            slot.in_flight_request_id = req_id
+            completed_normally = False
+            recovered_stale_busy = False
+            inflight: Optional[InFlightRequest] = None
 
-            callback_url = (
-                f"{self.callback_base_url}/api/bridge/callback"
-                if self.callback_base_url
-                else ""
-            )
+            try:
+                inflight = InFlightRequest(
+                    request_id=req_id,
+                    client_id=client.client_id,
+                    slot_key=slot.slot_key,
+                    tab_id=slot.tab_id,
+                    prompt=sanitized_prompt,
+                    reset_chat=reset_chat,
+                    stream=True,
+                    target_model=target_model,
+                )
+                self._pending[req_id] = inflight
 
-            if len(sanitized_prompt) > PROMPT_CHUNK_THRESHOLD:
-                slices = [
-                    sanitized_prompt[i : i + PROMPT_CHUNK_SIZE]
-                    for i in range(0, len(sanitized_prompt), PROMPT_CHUNK_SIZE)
-                ]
-                total_chunks = len(slices)
-                for idx, chunk_str in enumerate(slices):
-                    chunk_cmd: Dict[str, Any] = {
-                        "type": "execute_prompt_chunk",
+                if len(sanitized_prompt) > PROMPT_CHUNK_THRESHOLD:
+                    slices = [
+                        sanitized_prompt[i : i + PROMPT_CHUNK_SIZE]
+                        for i in range(0, len(sanitized_prompt), PROMPT_CHUNK_SIZE)
+                    ]
+                    total_chunks = len(slices)
+                    for idx, chunk_str in enumerate(slices):
+                        chunk_cmd: Dict[str, Any] = {
+                            "type": "execute_prompt_chunk",
+                            "request_id": req_id,
+                            "chunk_index": idx,
+                            "total_chunks": total_chunks,
+                            "data": chunk_str,
+                        }
+                        if slot.tab_id is not None:
+                            chunk_cmd["tab_id"] = slot.tab_id
+                        await self._send_command_to_client(client, chunk_cmd)
+
+                    command: Dict[str, Any] = {
+                        "type": "execute_prompt",
                         "request_id": req_id,
-                        "chunk_index": idx,
+                        "prompt": "",
+                        "chunked": True,
                         "total_chunks": total_chunks,
-                        "data": chunk_str,
+                        "target_model": target_model,
+                        "reset_chat": reset_chat,
+                        "stream": True,
+                        "timeout_ms": int(request_timeout * 1000),
+                        "callback_url": callback_url,
                     }
-                    if slot.tab_id is not None:
-                        chunk_cmd["tab_id"] = slot.tab_id
-                    await self._send_command_to_client(client, chunk_cmd)
+                else:
+                    command = {
+                        "type": "execute_prompt",
+                        "request_id": req_id,
+                        "prompt": sanitized_prompt,
+                        "target_model": target_model,
+                        "reset_chat": reset_chat,
+                        "stream": True,
+                        "timeout_ms": int(request_timeout * 1000),
+                        "callback_url": callback_url,
+                    }
+                command["attachments"] = attachments or []
+                command["image_generation"] = image_generation
+                command["video_generation"] = video_generation
+                if require_existing_history:
+                    command["require_existing_history"] = True
+                if expected_session_id:
+                    command["expected_session_id"] = expected_session_id
+                if stale_attempt > 0:
+                    command["supersede_stale"] = True
+                if slot.tab_id is not None:
+                    command["tab_id"] = slot.tab_id
 
-                command: Dict[str, Any] = {
-                    "type": "execute_prompt",
-                    "request_id": req_id,
-                    "prompt": "",
-                    "chunked": True,
-                    "total_chunks": total_chunks,
-                    "target_model": target_model,
-                    "reset_chat": reset_chat,
-                    "stream": True,
-                    "timeout_ms": int(request_timeout * 1000),
-                    "callback_url": callback_url,
-                }
-            else:
-                command = {
-                    "type": "execute_prompt",
-                    "request_id": req_id,
-                    "prompt": sanitized_prompt,
-                    "target_model": target_model,
-                    "reset_chat": reset_chat,
-                    "stream": True,
-                    "timeout_ms": int(request_timeout * 1000),
-                    "callback_url": callback_url,
-                }
-            command["attachments"] = attachments or []
-            command["image_generation"] = image_generation
-            command["video_generation"] = video_generation
-            if slot.tab_id is not None:
-                command["tab_id"] = slot.tab_id
+                await self._send_command_to_client(client, command)
 
-            await self._send_command_to_client(client, command)
+                emitted_parts: List[str] = []
+                sliding_window = request_timeout
+                progress_dom = progress_net = 0
+                submit_window_granted = False
+                deadline = time.monotonic() + request_timeout
 
-            emitted_parts: List[str] = []
-            sliding_window = request_timeout
-            progress_dom = progress_net = 0
-            deadline = time.monotonic() + request_timeout
-
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    slot.last_dispatch_submitted = True
-                    self._total_errors += 1
-                    raise BridgeTimeoutError(f"网页端响应超时（>{request_timeout:.0f}s）。")
-
-                try:
-                    event = await asyncio.wait_for(
-                        inflight.events.get(),
-                        timeout=min(remaining, 15.0),
-                    )
-                except asyncio.TimeoutError:
-                    # Yield empty string heartbeat so SSE streams can emit `: keepalive` comments
-                    yield ""
-                    continue
-
-                ev_type = event.get("type")
-                if ev_type == "progress":
-                    dom_len = max(0, int(event.get("dom_len") or 0))
-                    net_len = max(0, int(event.get("net_len") or 0))
-                    if dom_len > progress_dom or net_len > progress_net:
-                        deadline = max(deadline, time.monotonic() + sliding_window)
-                    progress_dom = max(progress_dom, dom_len)
-                    progress_net = max(progress_net, net_len)
-                    yield ""
-                    continue
-                if ev_type == "chunk":
-                    delta = event.get("delta", "")
-                    if delta:
-                        emitted_parts.append(delta)
-                        yield delta
-                    deadline = max(deadline, time.monotonic() + sliding_window)
-                elif ev_type == "error":
-                    raise BridgeExecutionError(str(event.get("message") or "网页端执行失败"))
-
-                elif ev_type == "done":
-                    if output_images is not None:
-                        output_images.extend(event.get("output_images") or [])
-                    if output_files is not None:
-                        output_files.extend(event.get("output_files") or [])
-                    final_reply = str(event.get("reply") or "")
-                    emitted_so_far = "".join(emitted_parts)
-
-                    if not emitted_so_far and final_reply:
-                        yield final_reply
-                        emitted_so_far = final_reply
-                    elif final_reply and final_reply.startswith(emitted_so_far):
-                        tail = final_reply[len(emitted_so_far) :]
-                        if tail:
-                            yield tail
-                    elif final_reply != emitted_so_far:
-                        common = 0
-                        for left, right in zip(emitted_so_far, final_reply):
-                            if left != right:
-                                break
-                            common += 1
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        inflight.terminal_received = True
+                        slot.last_dispatch_submitted = True
                         self._total_errors += 1
-                        self.add_log("error", f"Reply integrity request={req_id[:8]} source={event.get('source')} streamed={len(emitted_so_far)} final={len(final_reply)} common_prefix={common}", client.client_id)
-                        raise BridgeExecutionError("网页最终回复与已接收内容不一致，未将截断内容标为完成。")
+                        raise BridgeTimeoutError(f"网页端响应超时（>{request_timeout:.0f}s）。")
 
-                    completed_normally = True
-                    self.add_log("info", f"Reply complete request={req_id[:8]} source={event.get('source')} streamed={len(emitted_so_far)} final={len(final_reply)}", client.client_id)
-                    citations = event.get("citations") or []
-                    if self.include_citations and not suppress_citations and citations:
-                        formatted_refs = self._format_citations(citations, final_reply or emitted_so_far)
-                        if formatted_refs:
-                            yield formatted_refs
-                    break
+                    try:
+                        event = await asyncio.wait_for(
+                            inflight.events.get(),
+                            timeout=min(remaining, 15.0),
+                        )
+                    except asyncio.TimeoutError:
+                        if deadline - time.monotonic() <= 0:
+                            continue
+                        # Yield empty string heartbeat so SSE streams can emit `: keepalive` comments
+                        yield ""
+                        continue
 
-        finally:
-            self._pending.pop(req_id, None)
-            slot.in_flight_request_id = None
-            if not completed_normally and client is not None:
-                await self._send_cancel_safely(client, req_id, tab_id=slot.tab_id)
+                    ev_type = event.get("type")
+                    if ev_type == "connection_lost":
+                        raise BridgeConnectionLostError(event["message"])
+                    if ev_type == "progress":
+                        dom_len = max(0, int(event.get("dom_len") or 0))
+                        net_len = max(0, int(event.get("net_len") or 0))
+                        has_real_progress = dom_len > progress_dom or net_len > progress_net
+                        if has_real_progress or (event.get("submitted") is True and not submit_window_granted):
+                            submit_window_granted = True
+                            deadline = max(deadline, time.monotonic() + sliding_window)
+                        progress_dom = max(progress_dom, dom_len)
+                        progress_net = max(progress_net, net_len)
+                        yield ""
+                        continue
+                    if ev_type == "chunk":
+                        delta = event.get("delta", "")
+                        if delta:
+                            emitted_parts.append(delta)
+                            yield delta
+                            submit_window_granted = True
+                            deadline = max(deadline, time.monotonic() + sliding_window)
+                    elif ev_type == "error":
+                        err_msg = str(event.get("message") or "网页端执行失败")
+                        if (
+                            stale_attempt == 0
+                            and not emitted_parts
+                            and not inflight.submitted
+                            and "仍在处理上一项请求" in err_msg
+                        ):
+                            self._total_errors = max(0, self._total_errors - 1)
+                            self.add_log(
+                                "warn",
+                                f"Slot {slot.slot_key} residual busy state detected before submit; self-healing & retrying once",
+                                client.client_id,
+                            )
+                            recovered_stale_busy = True
+                            break
+                        raise BridgeExecutionError(err_msg)
+
+                    elif ev_type == "done":
+                        if output_images is not None:
+                            output_images.extend(event.get("output_images") or [])
+                        if output_files is not None:
+                            output_files.extend(event.get("output_files") or [])
+                        final_reply = str(event.get("reply") or "")
+                        emitted_so_far = "".join(emitted_parts)
+
+                        if not emitted_so_far and final_reply:
+                            yield final_reply
+                            emitted_so_far = final_reply
+                        elif final_reply and final_reply.startswith(emitted_so_far):
+                            tail = final_reply[len(emitted_so_far) :]
+                            if tail:
+                                yield tail
+                        elif final_reply != emitted_so_far:
+                            common = 0
+                            for left, right in zip(emitted_so_far, final_reply):
+                                if left != right:
+                                    break
+                                common += 1
+                            self._total_errors += 1
+                            self.add_log("error", f"Reply integrity request={req_id[:8]} source={event.get('source')} streamed={len(emitted_so_far)} final={len(final_reply)} common_prefix={common}", client.client_id)
+                            raise BridgeExecutionError("网页最终回复与已接收内容不一致，未将截断内容标为完成。")
+
+                        completed_normally = True
+                        self.add_log("info", f"Reply complete request={req_id[:8]} source={event.get('source')} streamed={len(emitted_so_far)} final={len(final_reply)}", client.client_id)
+                        citations = event.get("citations") or []
+                        if self.include_citations and not suppress_citations and citations:
+                            formatted_refs = self._format_citations(citations, final_reply or emitted_so_far)
+                            if formatted_refs:
+                                yield formatted_refs
+                        break
+
+            finally:
+                if inflight is not None:
+                    inflight.terminal_received = True
+                self._pending.pop(req_id, None)
+                try:
+                    if not completed_normally and client is not None:
+                        cancel_target_req = "" if recovered_stale_busy else req_id
+                        await self._send_cancel_safely(client, cancel_target_req, tab_id=slot.tab_id)
+                finally:
+                    slot.in_flight_request_id = None
+
+            if recovered_stale_busy:
+                if "cancel_ack" not in client.capabilities:
+                    await asyncio.sleep(0.45)
+                slot.last_dispatch_submitted = False
+                slot.last_dispatch_tab_reset = False
+                continue
+            break
 
     async def dispatch_complete_on_slot(
         self,
@@ -1931,6 +2316,8 @@ class BrowserBridgeHub:
         video_generation: bool = False,
         output_images: Optional[List[Dict[str, Any]]] = None,
         output_files: Optional[List[Dict[str, Any]]] = None,
+        require_existing_history: bool = False,
+        expected_session_id: Optional[str] = None,
     ) -> str:
         chunks: List[str] = []
         async for delta in self.dispatch_stream_on_slot(
@@ -1945,6 +2332,8 @@ class BrowserBridgeHub:
             video_generation=video_generation,
             output_images=output_images,
             output_files=output_files,
+            require_existing_history=require_existing_history,
+            expected_session_id=expected_session_id,
         ):
             if delta:
                 chunks.append(delta)
@@ -2019,12 +2408,34 @@ class BrowserBridgeHub:
         client: BrowserClientState,
         request_id: str,
         tab_id: Optional[int] = None,
+        wait_timeout: float = 5.5,
     ) -> None:
         cancel_cmd: Dict[str, Any] = {"type": "cancel_request", "request_id": request_id}
         if tab_id is not None:
             cancel_cmd["tab_id"] = tab_id
         try:
             if client.transport == "websocket":
+                supports_ack = (
+                    "cancel_ack" in client.capabilities
+                    and client.websocket is not None
+                    and wait_timeout > 0
+                )
+                if supports_ack:
+                    cancel_id = f"cancel-{uuid.uuid4().hex[:12]}"
+                    cancel_cmd["cancel_id"] = cancel_id
+                    loop = asyncio.get_running_loop()
+                    fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+                    self._pending_cancels[cancel_id] = (client.client_id, fut)
+                    try:
+                        sent = await self._safe_ws_send(client, cancel_cmd)
+                        if sent:
+                            try:
+                                await asyncio.wait_for(fut, timeout=wait_timeout)
+                            except asyncio.TimeoutError:
+                                pass
+                    finally:
+                        self._pending_cancels.pop(cancel_id, None)
+                    return
                 await self._safe_ws_send(client, cancel_cmd)
             else:
                 client.command_queue.put_nowait(cancel_cmd)

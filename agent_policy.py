@@ -38,7 +38,7 @@ GEMINI_DESKTOP_BASE_INSTRUCTIONS = f"""{GEMINI_DESKTOP_IDENTITY}
 
 # Collaboration, steering, and compaction continuity
 
-- Before emitting a tool call, share one brief, plain sentence explaining what you are checking or changing next. Keep your final answer fully self-contained so the user never needs to read earlier step notes.
+- Briefly explain the first tool step. During longer work report progress about once per minute and flag important findings promptly. Avoid repeating plans or narrating routine calls. Keep the final answer fully self-contained.
 - Treat follow-up user messages during active work as steering or refining the ongoing goal while preserving prior objectives and constraints; abandon or replace the task only when the user clearly cancels it or asks for an incompatible objective.
 - When conversation history is compacted into a summary, continue seamlessly as one logical chain of work: preserve the original objective, accepted preferences, completed edits, verified checks, and remaining work without restarting from scratch or repeating finished steps.
 
@@ -123,7 +123,8 @@ CODING_WORKFLOW = """[Coding workflow]
 Follow the user's and tool's complete instructions. Tools run on the client; their results are real evidence.
 For file work, locate the relevant paths/symbols first, then read bounded, line-numbered ranges (usually 100-200 lines).
 Use rg --files / rg -n and git diff --stat before opening large files or diffs. A full read of a known small file is fine.
-Batch independent searches, symbol lookups, bounded file reads, disjoint file patches, and parallel sub-agent calls in the same turn instead of splitting them across single-call turns; keep stateful commands, builds/tests, and dependent edits sequential. Never mix python/node one-liners, curl, shell loops/$(...), or file edits with other workspace read/exec calls in the same turn—emit a single codex_tool_call block whenever running a script, curl, or mutation.
+When the client allows parallel calls, gather the independent evidence needed for one decision together (e.g. implementation, callers and tests). Batch independent static reads OR disjoint patches OR independent parallel sub-agent calls. Otherwise emit one call. Combine related edits to one file in one patch. Never mix edits with checks; verify the actual result afterwards.
+Never mix python/node one-liners, curl, scripts, loops, substitutions, builds, tests or stateful commands with other calls. Run related checks using the existing test suite with clear per-check results. Preserve approvals and dependencies. For a bounded foreground command when blocked, use the declared yield_time_ms (often 10000-30000) rather than short polls. Preserve command timeouts. Do independent work while long jobs run.
 Do not concatenate several large files or dumps into one shell result. Request a suitable output budget using the tool's documented parameter; never invent parameters.
 A truncation warning means omitted content has NOT been read. Fetch only the missing relevant range, using a larger budget for an unavoidable long line; do not rerun the same bulk dump.
 Reuse file content already obtained unless it changed or a specific missing detail matters. Repeated reads without a new question do not advance the task.
@@ -171,6 +172,51 @@ def has_tool_history(messages) -> bool:
         (m.role or '').strip().lower() in {'tool', 'function'} or bool(m.normalized_tool_calls())
         for m in (messages or ())
     )
+
+
+_RECHECK_EDIT = re.compile(
+    r'(?:你做的|你改的|这次改的|改得)(?:不是很好|不太好|不好|不对)[，,。\s]*'
+    r'(?:请)?(?:你)?(?:自己|再)看(?:一下|看)?[。！!]?'
+    r'|(?:请)?(?:你)?(?:自己|再)检查(?:一下)?(?:并修复)?[。！!]?'
+    r'|(?:please )?(?:recheck your (?:work|changes)|check your (?:work|changes) again|fix your changes)[.!]?',
+    re.IGNORECASE,
+)
+
+
+def needs_workspace_recheck(messages, tools) -> bool:
+    """A direct request to recheck our preceding edit needs one client action."""
+    if not messages or messages[-1].role != 'user':
+        return False
+    names = {(t.get('function') or {}).get('name') for t in tools}
+    if not names.intersection({'apply_patch', 'functions.apply_patch'}):
+        return False
+    readers = {'read_file', 'functions.read_file', 'exec_command', 'functions.exec_command',
+               'view_image', 'functions.view_image'}
+    if not names.intersection(readers):
+        return False
+    content = messages[-1].content
+    if isinstance(content, list):
+        # Codex wraps an attached image with separate text parts. Match the entire
+        # remaining request so quoted examples and user qualifications stay inert.
+        content = '\n'.join(p['text'] for p in content if isinstance(p, dict) and isinstance(p.get('text'), str)
+                            and not re.fullmatch(r'<image name=\[Image #\d+\] path="[^"\n]+">|</image>', p['text']))
+    text = (content or '').strip()
+    if text.startswith('# Files mentioned by the user:') and text.count('\n## My request:\n') == 1:
+        text = text.partition('\n## My request:\n')[2].strip()
+    if not _RECHECK_EDIT.fullmatch(text):
+        return False
+    edited = False
+    in_previous_turn = True
+    for msg in reversed(messages[:-1]):
+        if msg.role == 'user':
+            if msg.text_content().lstrip().startswith('Side conversation boundary.'):
+                return False
+            in_previous_turn = False
+        if in_previous_turn and msg.role == 'assistant' and any(
+            call['function']['name'] in {'apply_patch', 'functions.apply_patch'} for call in msg.normalized_tool_calls()
+        ):
+            edited = True
+    return edited
 
 
 def reading_diagnostics(messages) -> dict:

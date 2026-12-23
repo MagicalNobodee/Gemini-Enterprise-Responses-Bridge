@@ -121,6 +121,14 @@ MONITORED_MODELS: tuple[Dict[str, Any], ...] = (
         "pool": "高阶推理号池",
         "is_primary": False,
     },
+    *({
+        "id": f"gemini-4-{name}",
+        "canonical": f"gemini-4-{name}",
+        "title": f"Gemini-{name.title()}",
+        "provider": "OpenAI 兼容",
+        "pool": "网页模型",
+        "is_primary": False,
+    } for name in ("helium", "neon", "hydrogen")),
     {
         "id": "gemini-3.1-pro",
         "canonical": "gemini-3.1-pro",
@@ -129,12 +137,20 @@ MONITORED_MODELS: tuple[Dict[str, Any], ...] = (
         "pool": "通用长文号池",
         "is_primary": False,
     },
-    {
-        "id": "gemini-3.8-flash",
-        "canonical": "gemini-3.8-flash",
-        "title": "Gemini-3.8-Flash",
+    *({
+        "id": f"gemini-{version}-flash",
+        "canonical": f"gemini-{version}-flash",
+        "title": f"Gemini-{version}-Flash",
         "provider": "OpenAI 兼容",
         "pool": "轻量高速号池",
+        "is_primary": False,
+    } for version in ("3.8", "3.7", "3.5")),
+    {
+        "id": "gemini-2.5-pro",
+        "canonical": "gemini-2.5-pro",
+        "title": "Gemini-2.5-Pro",
+        "provider": "OpenAI 兼容",
+        "pool": "通用长文号池",
         "is_primary": False,
     },
 )

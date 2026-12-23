@@ -1,7 +1,7 @@
 // MAIN-world driver: DOM controls the composer; the original RPC is the only reply source.
 
 (() => {
-  const DRIVER_VERSION = "2.8.6";
+  const DRIVER_VERSION = "2.8.14";
 
   // Optional Trusted Types policy (gracefully guarded if CSP `trusted-types` header restricts custom policy names;
   // all DOM mutations below strictly use `replaceChildren` + `createElement` + `textContent` and ZERO `innerHTML`!)
@@ -265,24 +265,27 @@
 
   function stripTrailingWebSuggestions(text) {
     const raw = String(text || "").replace(
-      /(^[ \t]{0,3}```[ \t]*)(?=(?:`{3,}|~{3,})[ \t]*suggested_questions\b|\[\[(?:suggested_questions|section:suggested_questions)\]\])/gim,
+      /(^[ \t]{0,3}```[ \t]*(?:<(?:end|start)_of_image>[ \t]*)*)(?=(?:`{3,}|~{3,})[ \t]*(?:suggested_questions\b|sug[a-z_]*\s*$|$)|\[\[(?:suggested_questions|section:suggested_questions)\]\])/gim,
       "$1\n"
     );
     const lines = raw.split("\n");
     const kept = [];
     let outerFence = "";
+    let outerFenceIsTool = false;
     let skipSuggestionFence = "";
+    let lastClosedToolFence = false;
     const fenceLineRe = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/;
 
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
+      const isLastLine = i === lines.length - 1;
       if (skipSuggestionFence) {
         const mClose = line.match(fenceLineRe);
         if (
           mClose &&
           mClose[1][0] === skipSuggestionFence[0] &&
           mClose[1].length >= skipSuggestionFence.length &&
-          !mClose[2].trim()
+          !mClose[2].replace(/<(?:end|start)_of_image>/gi, "").trim()
         ) {
           skipSuggestionFence = "";
         }
@@ -291,15 +294,36 @@
       if (!outerFence && /^[ \t]*\[\[(?:suggested_questions|section:suggested_questions)\]\]/i.test(line)) {
         break;
       }
-      const cleanedLine = line.replace(/\[\[section:[^\]]*\]\]/gi, "");
+      if (!outerFence && isLastLine) {
+        const trimmedTail = line.replace(/<(?:end|start)_of_image>/gi, "").trim().toLowerCase();
+        if (
+          trimmedTail.length >= 4 &&
+          trimmedTail.startsWith("[[") &&
+          ("[[suggested_questions]]".startsWith(trimmedTail) ||
+            "[[section:suggested_questions]]".startsWith(trimmedTail))
+        ) {
+          break;
+        }
+      }
+      const cleanedLine = line.replace(/\[\[section:[^\]]*\]\]|<(?:end|start)_of_image>/gi, "");
       const mFence = cleanedLine.match(fenceLineRe);
       if (!outerFence) {
-        if (mFence && /^suggested_questions(?:\b|$)/i.test(mFence[2].trim())) {
+        const fenceInfo = mFence ? mFence[2].trim().toLowerCase() : "";
+        if (
+          mFence &&
+          (/^suggested_questions(?:\b|$)/i.test(fenceInfo) ||
+            (isLastLine && fenceInfo.length >= 3 && "suggested_questions".startsWith(fenceInfo)) ||
+            (isLastLine && lastClosedToolFence && (!fenceInfo || "suggested_questions".startsWith(fenceInfo))))
+        ) {
           skipSuggestionFence = mFence[1];
           continue;
         }
         if (mFence) {
           outerFence = mFence[1];
+          outerFenceIsTool = fenceInfo === "codex_tool_call";
+          if (fenceInfo === "codex_tool_call") {
+            lastClosedToolFence = false;
+          }
         }
       } else if (
         mFence &&
@@ -307,7 +331,12 @@
         mFence[1].length >= outerFence.length &&
         !mFence[2].trim()
       ) {
+        lastClosedToolFence = outerFenceIsTool && /^`{3}$/.test(outerFence);
         outerFence = "";
+        outerFenceIsTool = false;
+      }
+      if (line.trim() && !mFence) {
+        lastClosedToolFence = false;
       }
       kept.push(line);
     }
@@ -315,18 +344,68 @@
   }
 
   function stripExplicitWebDecorations(text) {
-    return stripTrailingWebSuggestions(text).replace(/\[\[section:[^\]]*\]\]/gi, "\n\n");
+    return stripTrailingWebSuggestions(text)
+      .replace(/<(?:end|start)_of_image>/gi, "")
+      .replace(/\[\[section:[^\]]*\]\]/gi, "\n\n");
+  }
+
+  function parseToolJsonLenient(slice) {
+    try {
+      return JSON.parse(slice);
+    } catch (_) {
+      let out = "";
+      let inStr = false;
+      let repaired = false;
+      const invalidEsc = "*_|#[]'`~!<>()-+= ";
+      for (let i = 0; i < slice.length; i += 1) {
+        const ch = slice[i];
+        if (inStr) {
+          if (ch === "\\") {
+            if (i + 1 >= slice.length) throw new Error("truncated");
+            const nxt = slice[i + 1];
+            if ('"\\/bfnrt'.includes(nxt)) {
+              out += "\\" + nxt;
+              i += 1;
+              continue;
+            }
+            if (nxt === "u" && /^[0-9a-fA-F]{4}$/.test(slice.slice(i + 2, i + 6))) {
+              out += slice.slice(i, i + 6);
+              i += 5;
+              continue;
+            }
+            if (invalidEsc.includes(nxt)) {
+              out += nxt;
+              repaired = true;
+              i += 1;
+              continue;
+            }
+          } else if (ch === '"') {
+            inStr = false;
+          }
+        } else if (ch === '"') {
+          inStr = true;
+        }
+        out += ch;
+      }
+      if (!repaired) throw new Error("unrepaired");
+      return JSON.parse(out);
+    }
   }
 
   function replaceClientToolFences(text, replace) {
-    const opening = /(?:^[ \t]{0,3}|(?:\[\[section:[^\r\n]*?\]\][ \t]*)+)(?:\[\[section:[^\r\n]*?\]\][ \t]*)*(`{3,}|~{3,})([^\r\n]*)\r?$/gmi;
-    const wsOrSectionRe = /(?:\s+|\[\[section:[^\r\n]*?\]\])+/yi;
-    const exactCloseRe = /(?:```[ \t]*(?:(?:`{3,}|~{3,})[ \t]*)?suggested_questions\b[^\r\n]*(?:\r?\n[\s\S]*?^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*\r?$|\r?\n[\s\S]*$|\r?$)|```[ \t]*(?=(?:\[\[(?:section:[^\r\n]*?|suggested_questions|section:suggested_questions)\]\][ \t]*(?:\r?$|\r?\n)|\r?$|\r?\n)))/ymi;
+    const normalized = String(text || "").replace(
+      /(^[ \t]{0,3}```[ \t]*(?:<(?:end|start)_of_image>[ \t]*)*)(?=```[ \t]*codex_tool_call\b)/gim,
+      "$1\n"
+    );
+    text = normalized;
+    const opening = /(?:^[ \t\u200b\u200c\u200d\ufeff]{0,3}|(?:(?:\[\[section:[^\r\n]*?\]\]|<(?:end|start)_of_image>)[ \t]*)+)(?:(?:\[\[section:[^\r\n]*?\]\]|<(?:end|start)_of_image>)[ \t]*)*(`{3,}|~{3,})([^\r\n]*)\r?$/gmi;
+    const wsOrSectionRe = /(?:[\s\u200b\u200c\u200d\ufeff]+|\[\[section:[^\r\n]*?\]\]|<(?:end|start)_of_image>)+/yi;
+    const exactCloseRe = /(?:(?:---+[ \t\r\n]+)*(?:```|\\`\\`\\`)[ \t\u200b\u200c\u200d\ufeff]*(?:<(?:end|start)_of_image>[ \t]*)*(?:(?:`{3,}|~{3,})[ \t]*)?suggested_questions\b[^\r\n]*(?:\r?\n[\s\S]*?^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*(?:<(?:end|start)_of_image>[ \t]*)*\r?$|\r?\n[\s\S]*$|\r?$)|(?:---+[ \t\r\n]+)*(?:```(?!`)|\\`\\`\\`(?!\\?`))[ \t\u200b\u200c\u200d\ufeff]*(?:(?:<(?:end|start)_of_image>|---+)[ \t\u200b\u200c\u200d\ufeff]*)*(?=(?:\[\[(?:section:[^\r\n]*?|suggested_questions|section:suggested_questions)\]\][ \t]*(?:<(?:end|start)_of_image>[ \t]*)*)*(?:\r?$|\r?\n)))/ymi;
     let match, cursor = 0, output = "";
     while ((match = opening.exec(text))) {
       const fence = match[1];
-      const language = match[2].replace(/\[\[section:[^\]]*\]\]/gi, "").trim().toLowerCase();
-      const closing = new RegExp("^[ \\t]{0,3}" + fence[0] + "{" + fence.length + ",}[ \\t]*\\r?$", "gm");
+      const language = match[2].replace(/\[\[section:[^\]]*\]\]|<(?:end|start)_of_image>/gi, "").trim().toLowerCase();
+      const closing = new RegExp("^[ \\t]{0,3}" + fence[0] + "{" + fence.length + ",}[ \\t]*(?:<(?:end|start)_of_image>[ \\t]*)*\\r?$", "gmi");
       closing.lastIndex = opening.lastIndex;
       if (language !== "codex_tool_call" || fence !== "```") {
         const end = closing.exec(text);
@@ -354,7 +433,7 @@
         }
         if (depth !== 0) { parseOk = false; break; }
         try {
-          parsedValues.push(JSON.parse(text.slice(pos, end)));
+          parsedValues.push(parseToolJsonLenient(text.slice(pos, end)));
         } catch (_) {
           parseOk = false;
           break;
@@ -392,6 +471,7 @@
       calls.push(JSON.stringify(stable(value)));
       return marker + (calls.length - 1) + "\0";
     };
+    text = stripTrailingWebSuggestions(text);
     text = replaceClientToolFences(text, remember);
     text = stripExplicitWebDecorations(text);
     text = text
@@ -405,7 +485,7 @@
   }
 
   function findLastUnclosedToolFence(text) {
-    const opening = /(?:^[ \t]{0,3}|(?:\[\[section:[^\r\n]*?\]\][ \t]*)+)```[ \t]*(?:\[\[section:[^\r\n]*?\]\][ \t]*)*codex_tool_call(?:[ \t]*\[\[section:[^\r\n]*?\]\])*[ \t]*\r?$/gmi;
+    const opening = /(?:^[ \t]{0,3}|(?:(?:\[\[section:[^\r\n]*?\]\]|<(?:end|start)_of_image>)[ \t]*)+)```[ \t]*(?:(?:\[\[section:[^\r\n]*?\]\]|<(?:end|start)_of_image>)[ \t]*)*codex_tool_call(?:[ \t]*(?:\[\[section:[^\r\n]*?\]\]|<(?:end|start)_of_image>))*[ \t]*\r?$/gmi;
     let m, lastOpen = -1;
     while ((m = opening.exec(text))) {
       const tailProbe = text.slice(m.index);
@@ -414,6 +494,120 @@
       }
     }
     return lastOpen;
+  }
+
+  function hasTruncatedReplyTail(rawText) {
+    const text = String(rawText || "");
+    if (!text.trim()) return false;
+    if (findLastUnclosedToolFence(text) >= 0) return true;
+    if (!text.includes("[[")) return false;
+    const lines = text.split("\n");
+    let outerFence = "";
+    let skipSuggestionFence = "";
+    const fenceLineRe = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (skipSuggestionFence) {
+        const mClose = line.replace(/<(?:end|start)_of_image>/gi, "").match(fenceLineRe);
+        if (
+          mClose &&
+          mClose[1][0] === skipSuggestionFence[0] &&
+          mClose[1].length >= skipSuggestionFence.length &&
+          !mClose[2].trim()
+        ) {
+          skipSuggestionFence = "";
+        }
+        continue;
+      }
+      if (!outerFence && /^[ \t]*\[\[(?:suggested_questions|section:suggested_questions)\]\]/i.test(line)) {
+        return false;
+      }
+      const cleanedLine = line.replace(/\[\[section:[^\]]*\]\]|<(?:end|start)_of_image>/gi, "");
+      const mFence = cleanedLine.match(fenceLineRe);
+      if (!outerFence) {
+        const fenceInfo = mFence ? mFence[2].trim().toLowerCase() : "";
+        if (mFence && /^suggested_questions(?:\b|$)/i.test(fenceInfo)) {
+          skipSuggestionFence = mFence[1];
+          continue;
+        }
+        if (mFence) {
+          outerFence = mFence[1];
+        }
+      } else if (
+        mFence &&
+        mFence[1][0] === outerFence[0] &&
+        mFence[1].length >= outerFence.length &&
+        !mFence[2].trim()
+      ) {
+        outerFence = "";
+      }
+    }
+    if (outerFence || skipSuggestionFence) return false;
+    const tailLine = lines[lines.length - 1].replace(/<(?:end|start)_of_image>/gi, "").trimEnd();
+    return /\[\[\s*section(?::[^\]\r\n]*)?$/i.test(tailLine);
+  }
+
+  function extractPacketAbortReason(node, depth = 0) {
+    if (!node || typeof node !== "object" || depth > 8) return "";
+    if (node.thought === true || node.isThought === true || node.role === "thought" || node.type === "thought") {
+      return "";
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = extractPacketAbortReason(item, depth + 1);
+        if (found) return found;
+      }
+      return "";
+    }
+    if (node.error && typeof node.error === "object" && !Array.isArray(node.error)) {
+      if (typeof node.error.message === "string" && node.error.message.trim()) {
+        return node.error.message.trim();
+      }
+      if (typeof node.error.status === "string" && node.error.status.trim()) {
+        return node.error.status.trim();
+      }
+      if (typeof node.error.code === "number" && node.error.code >= 400) {
+        return `HTTP ${node.error.code}`;
+      }
+    }
+    if (
+      typeof node.finishReason === "string" &&
+      /^(OTHER|ABORTED|CANCELLED|ERROR|FAILED|MALFORMED_FUNCTION_CALL|UNEXPECTED_TOOL_CALL)$/i.test(
+        node.finishReason.trim()
+      )
+    ) {
+      return `finishReason=${node.finishReason.trim()}`;
+    }
+    if (
+      typeof node.state === "string" &&
+      /^(FAILED|ABORTED|CANCELLED)$/i.test(node.state.trim()) &&
+      (node.replies || node.steps || node.summary || node.references || typeof node.answerText === "string")
+    ) {
+      return `state=${node.state.trim()}`;
+    }
+    for (const key of Object.keys(node)) {
+      if (
+        [
+          "groundedContent",
+          "parts",
+          "text",
+          "summaryText",
+          "suggestedQuestions",
+          "suggested_questions",
+          "relatedQuestions",
+          "citations",
+          "references"
+        ].includes(key)
+      ) {
+        continue;
+      }
+      const child = node[key];
+      if (child && typeof child === "object") {
+        const found = extractPacketAbortReason(child, depth + 1);
+        if (found) return found;
+      }
+    }
+    return "";
   }
 
   function extractSnapshotSuffixCore(snapshotText, existingText) {
@@ -633,16 +827,9 @@
                 try {
                   const parsed = JSON.parse(candidate);
                   parsedPackets += 1;
-                  if (
-                    parsed &&
-                    typeof parsed === "object" &&
-                    !Array.isArray(parsed) &&
-                    parsed.error &&
-                    typeof parsed.error === "object" &&
-                    typeof parsed.error.message === "string" &&
-                    parsed.error.message
-                  ) {
-                    rpcErrorMessage = parsed.error.message;
+                  const pktAbort = extractPacketAbortReason(parsed);
+                  if (pktAbort && !rpcErrorMessage) {
+                    rpcErrorMessage = pktAbort;
                   }
                   parseJsonPacketIntoJob(parsed, job, streamToken);
                 } catch (_) {
@@ -697,7 +884,10 @@
         (!job.activeStreams || job.activeStreams.size === 0)
       );
       if (job && !job.cancelled && !job.completed) {
-        if (
+        if ((isPrimary || noOtherStream) && rpcErrorMessage) {
+          job.networkError = `ERR_GEMINI_INCOMPLETE_RESPONSE: 网页接口中途报错 (${rpcErrorMessage})`;
+          logDriver("warn", job.networkError);
+        } else if (
           isPrimary &&
           streamEnded &&
           parsedPackets > 0 &&
@@ -713,10 +903,7 @@
           (isPrimary || noOtherStream) &&
           (!streamEnded || objDepth > 0 || arrayDepth > 0 || inString || invalidPacket)
         ) {
-          job.networkError = "网页响应流中断或数据不完整。";
-          logDriver("warn", job.networkError);
-        } else if ((isPrimary || noOtherStream) && rpcErrorMessage && !job.networkText) {
-          job.networkError = `网页接口返回错误: ${rpcErrorMessage}`;
+          job.networkError = "ERR_GEMINI_INCOMPLETE_RESPONSE: 网页响应流中断或数据不完整。";
           logDriver("warn", job.networkError);
         }
       }
@@ -951,6 +1138,39 @@
     return rect.width > 8 && rect.height > 8;
   }
 
+  function isElementRenderedInHiddenTab(el) {
+    if (!el || typeof window.getComputedStyle !== "function") {
+      return false;
+    }
+    if (!Boolean(document.hidden || document.visibilityState === "hidden")) {
+      return false;
+    }
+    let cur = el;
+    let guard = 0;
+    while (cur && guard < 12) {
+      guard += 1;
+      if (cur.nodeType === 1 || (cur.nodeType === undefined && cur.tagName)) {
+        if (cur.hasAttribute && cur.hasAttribute("hidden")) return false;
+        if (cur.getAttribute && cur.getAttribute("aria-hidden") === "true") return false;
+        try {
+          const st = window.getComputedStyle(cur);
+          if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) {
+            return false;
+          }
+        } catch (_) {}
+      }
+      if (cur.parentElement) {
+        cur = cur.parentElement;
+      } else if (cur.parentNode && cur.parentNode.host) {
+        cur = cur.parentNode.host;
+      } else {
+        const rn = cur.getRootNode ? cur.getRootNode() : null;
+        cur = rn && rn.host ? rn.host : null;
+      }
+    }
+    return true;
+  }
+
   function getShadowHostChainTagString(el) {
     const tags = [];
     let cur = el;
@@ -973,23 +1193,37 @@
   function findComposerInput() {
     if (driverConfig.customInputSelector) {
       const customMatches = querySelectorAllDeep(driverConfig.customInputSelector).filter(
-        isElementVisible
+        (el) => isElementVisible(el) || isElementRenderedInHiddenTab(el)
       );
       if (customMatches.length > 0) {
         return customMatches[0];
       }
     }
 
-    const candidates = querySelectorAllDeep(
+    const selectorList = [
+      '.ProseMirror[contenteditable="true"]',
+      'div[contenteditable="true"][role="textbox"]',
+      'div[contenteditable="plaintext-only"]',
+      '[contenteditable="true"]',
+      "textarea",
+      'input[type="text"]'
+    ].join(", ");
+
+    let candidates = querySelectorAllDeep(selectorList).filter(
+      (el) => isElementVisible(el) && !el.disabled && !el.readOnly
+    );
+
+    if (candidates.length === 0 && Boolean(document.hidden || document.visibilityState === "hidden")) {
+      candidates = querySelectorAllDeep(
       [
         '.ProseMirror[contenteditable="true"]',
         'div[contenteditable="true"][role="textbox"]',
         'div[contenteditable="plaintext-only"]',
-        '[contenteditable="true"]',
-        "textarea",
-        'input[type="text"]'
+          '[contenteditable="true"]',
+          "textarea"
       ].join(", ")
-    ).filter((el) => isElementVisible(el) && !el.disabled && !el.readOnly);
+      ).filter((el) => isElementRenderedInHiddenTab(el) && !el.disabled && !el.readOnly);
+    }
 
     if (candidates.length === 0) {
       return null;
@@ -1059,7 +1293,7 @@
     const sendHintRe =
       /\b(send|submit|ask|run|arrow_upward|arrow_forward|north|submitting)\b|发送|提交|提问/i;
     const excludeHintRe =
-      /attach|upload|mic|voice|audio|stop|clear|reset|copy|more|menu|settings|new chat|model|argon|carbon|pro|flash|auto|上传|语音|停止|清空|新建|模型/i;
+      /attach|upload|mic|voice|audio|stop|clear|reset|copy|more|menu|settings|new chat|model|helium|neon|hydrogen|argon|carbon|pro|flash|auto|上传|语音|停止|清空|新建|模型/i;
 
     // Walk up shadow/DOM ancestors near inputEl first so we pick the composer's own button
     let container = inputEl;
@@ -1114,6 +1348,18 @@
     );
   }
 
+  // ProseMirror may change whitespace and paragraph markup when it reads a draft.
+  function hasComposerLoadedPrompt(inputEl, promptText) {
+    if (!inputEl || inputEl.isConnected === false) return false;
+    const tag = inputEl.tagName ? inputEl.tagName.toUpperCase() : "";
+    const rawActual =
+      tag === "TEXTAREA" || tag === "INPUT"
+        ? String(inputEl.value || "")
+        : String(inputEl.textContent || inputEl.innerText || "");
+    const normalize = (text) => text.replace(/[\s\u200b]+/g, "").normalize("NFC");
+    return normalize(rawActual) === normalize(promptText);
+  }
+
   async function fillInputWithPrompt(inputEl, promptText) {
     inputEl.focus();
     await nextAnimationFrame();
@@ -1147,8 +1393,6 @@
         (typeof document.hasFocus === "function" && !document.hasFocus())
     );
     const isLargePrompt = promptText.length > 3000;
-    const readEditorText = () => readComposerCurrentText(inputEl);
-
     let insertedCleanly = false;
 
     // Select all existing text first so insertion replaces any stale draft
@@ -1175,7 +1419,9 @@
             data: promptText
           })
         );
-        insertedCleanly = document.execCommand("insertText", false, promptText);
+        insertedCleanly =
+          document.execCommand("insertText", false, promptText) &&
+          hasComposerLoadedPrompt(inputEl, promptText);
       } catch (_) {
         insertedCleanly = false;
       }
@@ -1184,7 +1430,7 @@
     // Strategy 2: Synthetic plain-text `ClipboardEvent("paste")` + `InputEvent`
     // ProseMirror handles `paste` with `text/plain` natively in memory in a single transaction!
     if (
-      (!insertedCleanly || (promptText.trim() && !readEditorText())) &&
+      !insertedCleanly &&
       typeof DataTransfer === "function" &&
       typeof ClipboardEvent === "function"
     ) {
@@ -1199,47 +1445,24 @@
         });
         inputEl.dispatchEvent(pasteEv);
         await nextAnimationFrame();
-        if (readEditorText()) {
-          insertedCleanly = true;
-        }
+        insertedCleanly = hasComposerLoadedPrompt(inputEl, promptText);
       } catch (_) {}
     }
 
-    // Strategy 3: Safe `replaceChildren` + `cloneNode` / `textContent` batched paragraph nodes + `InputEvent`
-    if (!insertedCleanly || (promptText.trim() && !readEditorText())) {
-      const frag = document.createDocumentFragment
-        ? document.createDocumentFragment()
-        : null;
-      const lines = promptText.split("\n");
-      const batchSize = lines.length > 48 ? Math.max(64, Math.ceil(lines.length / 24)) : 1;
-      const protoP = document.createElement("p");
-
-      if (typeof inputEl.replaceChildren === "function") {
-        inputEl.replaceChildren();
-      } else {
-        while (inputEl.firstChild) {
-          inputEl.removeChild(inputEl.firstChild);
-        }
-      }
-
-      const targetContainer = frag || inputEl;
-      for (let idx = 0; idx < lines.length; idx += batchSize) {
-        const p =
-          typeof protoP.cloneNode === "function"
-            ? protoP.cloneNode(false)
-            : document.createElement("p");
-        const sliceText =
-          batchSize === 1 ? lines[idx] : lines.slice(idx, idx + batchSize).join("\n");
-        if (sliceText) {
-          p.textContent = sliceText;
+    // Literal line feeds inside a paragraph become spaces when ProseMirror reparses the DOM.
+    // Build one paragraph per line and replace the draft in one DOM update.
+    if (!insertedCleanly) {
+      const frag = document.createDocumentFragment();
+      for (const line of promptText.split(/\r\n?|\n/)) {
+        const p = document.createElement("p");
+        if (line) {
+          p.textContent = line;
         } else {
           p.appendChild(document.createElement("br"));
         }
-        targetContainer.appendChild(p);
+        frag.appendChild(p);
       }
-      if (frag) {
-        inputEl.appendChild(frag);
-      }
+      inputEl.replaceChildren(frag);
 
       const eventData = promptText.length > 4000 ? null : promptText;
       inputEl.dispatchEvent(
@@ -1321,6 +1544,16 @@
 
     // Step A: Primary click or Enter keydown
     assertJobActive(job);
+    if (inputEl.isConnected === false) inputEl = findComposerInput() || inputEl;
+    if (!hasComposerLoadedPrompt(inputEl, promptText) && inputEl.isConnected !== false) {
+      await fillInputWithPrompt(inputEl, promptText);
+      await nextAnimationFrame();
+      assertJobActive(job);
+    }
+    if (!hasComposerLoadedPrompt(inputEl, promptText)) {
+      throw new Error("网页输入框未能写入完整请求，请重试。");
+    }
+    sendBtn = findSendButton(inputEl);
     let method = "enter_keypress";
     if (sendBtn) {
       sendBtn.click();
@@ -1337,17 +1570,20 @@
       }
     }
 
-    // Try one submission method at a time, then wait for acknowledgement.
-    sendBtn = findSendButton(inputEl) || sendBtn;
-    if (sendBtn) {
-      dispatchRealisticClick(sendBtn);
-      method = "realistic_button_click";
-    } else {
-      const form = inputEl.closest ? inputEl.closest("form") : null;
-      if (form && typeof form.requestSubmit === "function") {
-        form.requestSubmit();
+    // A changing draft after a click can mean the page is still processing the first attempt.
+    if (hasSubmissionStarted()) return method;
+    if (hasComposerLoadedPrompt(inputEl, promptText)) {
+      sendBtn = findSendButton(inputEl);
+      if (sendBtn) {
+        dispatchRealisticClick(sendBtn);
+        method = "realistic_button_click";
       } else {
-        dispatchEnterKeySequence(inputEl);
+        const form = inputEl.closest ? inputEl.closest("form") : null;
+        if (form && typeof form.requestSubmit === "function") {
+          form.requestSubmit();
+        } else {
+          dispatchEnterKeySequence(inputEl);
+        }
       }
     }
 
@@ -1367,18 +1603,16 @@
     if (hasSubmissionStarted()) return method;
 
     const activeInput = findComposerInput() || inputEl;
-    if (!readComposerCurrentText(activeInput) && !hasSubmissionStarted()) {
-      await fillInputWithPrompt(activeInput, promptText);
-      await sleep(100);
-    }
-    const healedBtn = findSendButton(activeInput);
-    assertJobActive(job);
-    if (healedBtn) {
-      dispatchRealisticClick(healedBtn);
-      method = "tab_activated_button_click";
-    } else {
-      dispatchEnterKeySequence(activeInput);
-      method = "tab_activated_enter";
+    if (hasComposerLoadedPrompt(activeInput, promptText)) {
+      inputEl = activeInput;
+      const healedBtn = findSendButton(inputEl);
+      if (healedBtn) {
+        dispatchRealisticClick(healedBtn);
+        method = "tab_activated_button_click";
+      } else {
+        dispatchEnterKeySequence(inputEl);
+        method = "tab_activated_enter";
+      }
     }
 
     for (let i = 0; i < 8; i += 1) {
@@ -2012,7 +2246,7 @@
       /\b(send|submit|attach|upload|mic|voice|audio|stop|clear|copy|new chat|new conversation|history|settings|share|feedback|help|sign out|tools|sources|connectors|data stores)\b|发送|提交|上传|附件|语音|停止|清空|新建|新会话|历史|设置|分享|反馈|工具|数据源|连接器/i;
 
     const explicitModelNameRe =
-      /\b(gemini|3\.1\s*[-]?\s*pro|3\.1pro|4(?:\.0)?\s*[-]?\s*argon|4argon|argon|4(?:\.0)?\s*[-]?\s*carbon|4carbon|carbon|3\.8\s*[-]?\s*flash|3\.8flash|2\.5\s*[-]?\s*pro|2\.5\s*[-]?\s*flash|2\.0\s*[-]?\s*flash)\b/i;
+      /\b(gemini|3\.1\s*[-]?\s*pro|3\.1pro|4(?:\.0)?\s*[-]?\s*argon|4argon|helium|neon|hydrogen|argon|4(?:\.0)?\s*[-]?\s*carbon|4carbon|carbon|3\.8\s*[-]?\s*flash|3\.8flash|2\.5\s*[-]?\s*pro|2\.5\s*[-]?\s*flash|2\.0\s*[-]?\s*flash)\b/i;
     const shortModePillRe =
       /^(auto|自动|fast|pro|flash|thinking|reasoning|ultra|standard|default)$/i;
     const modelAttrRe = /\b(model|llm|select model|choose model|switch model)\b|模型|切换模型|选择模型/i;
@@ -2408,7 +2642,10 @@
 
   function collectAssistantReplyTexts() {
     const selector = driverConfig.customReplySelector || ASSISTANT_CONTAINER_SELECTORS;
-    const rawNodes = querySelectorAllDeep(selector).filter(isElementVisible);
+    let rawNodes = querySelectorAllDeep(selector).filter(isElementVisible);
+    if (rawNodes.length === 0 && Boolean(document.hidden || document.visibilityState === "hidden")) {
+      rawNodes = querySelectorAllDeep(selector).filter(isElementRenderedInHiddenTab);
+    }
 
     // Filter out ancestor containers across Shadow DOM boundaries that wrap matched inner containers
     const leafContainers = rawNodes.filter(
@@ -2433,10 +2670,46 @@
   }
 
   function stopJob(job) {
+    if (!job) return;
     job.cancelled = true;
     if (job.cancelStream) job.cancelStream();
+    if (job.wakeWaiters) job.wakeWaiters();
     const stopButton = findGenerationStopButton();
     if (stopButton) stopButton.click();
+  }
+
+  async function cancelActiveJobAndSettle(requestId, waitMs = 3500) {
+    const target =
+      activeJob && (!requestId || activeJob.requestId === requestId)
+        ? activeJob
+        : null;
+    if (!target) {
+      if (!requestId && isPageStillGenerating()) {
+        const btn = findGenerationStopButton();
+        if (btn) btn.click();
+      }
+      return { ok: true, cancelled: false, active: Boolean(activeJob) };
+    }
+    stopJob(target);
+    const deadline = Date.now() + Math.max(200, Number(waitMs) || 3500);
+    if (target.donePromise) {
+      const remain = Math.max(50, deadline - Date.now());
+      await Promise.race([target.donePromise, sleep(remain)]);
+    }
+    if (activeJob === target) {
+      target.completed = true;
+      activeJob = null;
+    }
+    while (Date.now() < deadline && isPageStillGenerating()) {
+      const stopButton = findGenerationStopButton();
+      if (stopButton) stopButton.click();
+      await sleep(140);
+    }
+    return {
+      ok: true,
+      cancelled: true,
+      settled: !isPageStillGenerating() && !activeJob
+    };
   }
 
   function assertJobActive(job) {
@@ -2593,10 +2866,122 @@
     return new File([bytes], fallbackName || "attachment.bin", { type: mime });
   }
 
+  const USER_TURN_CONTAINER_SELECTORS = [
+    "ucs-user-query",
+    "ucs-query",
+    "user-query",
+    '[data-message-author-role="user"]',
+    ".user-message",
+    ".user-query",
+    ".query-bubble"
+  ].join(", ");
+
+  function countRenderedUserTurns() {
+    let rawNodes = querySelectorAllDeep(USER_TURN_CONTAINER_SELECTORS).filter(isElementVisible);
+    if (rawNodes.length === 0 && Boolean(document.hidden || document.visibilityState === "hidden")) {
+      rawNodes = querySelectorAllDeep(USER_TURN_CONTAINER_SELECTORS).filter(isElementRenderedInHiddenTab);
+    }
+    const leafNodes = rawNodes.filter(
+      (node) => !rawNodes.some((other) => other !== node && containsDeep(node, other))
+    );
+    return leafNodes.filter((node) => String(node.textContent || "").trim().length > 0).length;
+  }
+
+  function detectSessionErrorState() {
+    const errNodes = querySelectorAllDeep(
+      '[role="alert"], [role="dialog"], md-dialog[open], ucs-error, .error-message, .mat-mdc-snack-bar-label'
+    ).filter((el) => isElementVisible(el) || isElementRenderedInHiddenTab(el));
+    for (const node of errNodes) {
+      const txt = String(node.textContent || "").trim();
+      if (
+        txt &&
+        txt.length <= 400 &&
+        /conversation not found|session not found|unable to load (?:this )?(?:conversation|session|chat)|could not load (?:this )?(?:conversation|session)|no longer available|未找到(?:该)?(?:对话|会话)|会话不存在|无法加载(?:该)?(?:对话|会话)|对话已失效/i.test(
+          txt
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const INCOMPLETE_RESPONSE_BANNER_RE =
+    /Gemini couldn['’]t finish this response|Something went wrong partway through|(?:answer|response) above is incomplete|Gemini\s*无法完成此(?:次)?回复|无法完成此(?:次)?回复/i;
+
+  function isInsideCodeElement(el) {
+    let cur = el;
+    let guard = 0;
+    while (cur && guard < 30) {
+      guard += 1;
+      const tag = cur.tagName ? String(cur.tagName).toLowerCase() : "";
+      if (tag === "pre" || tag === "code" || tag === "ucs-code-block") {
+        return true;
+      }
+      if (cur.parentNode) {
+        cur = cur.parentNode;
+      } else if (cur.host) {
+        cur = cur.host;
+      } else {
+        const root = typeof cur.getRootNode === "function" ? cur.getRootNode() : null;
+        cur = root && root !== cur ? root.host || null : null;
+      }
+    }
+    return false;
+  }
+
+  function countIncompleteResponseBanners() {
+    const candidates = querySelectorAllDeep(
+      'ucs-error, [role="alert"], [role="status"], .error-message, .error-card, .incomplete-response, div, p, span'
+    ).filter((el) => isElementVisible(el) || isElementRenderedInHiddenTab(el));
+    const matched = [];
+    for (const node of candidates) {
+      if (isInsideCodeElement(node) || isInsideUserOrComposerNode(node)) continue;
+      const txt = String(node.textContent || "").replace(/\s+/g, " ").trim();
+      if (txt && txt.length <= 360 && INCOMPLETE_RESPONSE_BANNER_RE.test(txt)) {
+        matched.push(node);
+      }
+    }
+    const leafNodes = matched.filter(
+      (node) => !matched.some((other) => other !== node && containsDeep(node, other))
+    );
+    return leafNodes.length;
+  }
+
+  function isInsideUserOrComposerNode(el) {
+    if (!el || typeof el !== "object") return false;
+    const composer = findComposerInput();
+    const composerRoot = composer ? getComposerRootHost(composer) : null;
+    let cur = el;
+    let guard = 0;
+    while (cur && guard < 40) {
+      guard += 1;
+      if (composerRoot && cur === composerRoot) return true;
+      if (typeof cur.matches === "function") {
+        try {
+          if (cur.matches(USER_TURN_CONTAINER_SELECTORS)) return true;
+        } catch (_) {}
+      }
+      const tag = cur.tagName ? String(cur.tagName).toLowerCase() : "";
+      if (tag === "ucs-user-query" || tag === "ucs-query" || tag === "user-query") {
+        return true;
+      }
+      if (cur.parentNode) {
+        cur = cur.parentNode;
+      } else if (cur.host) {
+        cur = cur.host;
+      } else {
+        const root = typeof cur.getRootNode === "function" ? cur.getRootNode() : null;
+        cur = root && root !== cur ? root.host || null : null;
+      }
+    }
+    return false;
+  }
+
   function generatedImageNodes(baseline) {
     return querySelectorAllDeep('img').filter((img) => img.complete && img.naturalWidth >= 128 &&
       img.naturalHeight >= 128 && !/^https:\/\/www\.gstatic\.com\/vertexaisearch\/images\//i.test(img.currentSrc || img.src) &&
-      !baseline.has(img.currentSrc || img.src) && isElementVisible(img));
+      !baseline.has(img.currentSrc || img.src) && !isInsideUserOrComposerNode(img) && isElementVisible(img));
   }
 
   async function readGeneratedImages(nodes) {
@@ -2921,24 +3306,43 @@
     callback_url: callbackUrl,
     target_model: targetModel,
     reset_chat: resetChat,
+    require_existing_history: requireExistingHistory = false,
+    expected_session_id: expectedSessionId = "",
     timeout_ms: timeoutMs
   }) {
     const mediaGenerationMode = Boolean(imageGeneration || videoGeneration);
     if (activeJob) {
-      if (activeJob.requestId !== requestId) {
+      if (activeJob.requestId === requestId) {
+        return;
+      }
+      if (activeJob.cancelled || activeJob.completed) {
+        const staleJob = activeJob;
+        if (staleJob.donePromise) {
+          await Promise.race([staleJob.donePromise, sleep(2500)]);
+        }
+        if (activeJob === staleJob) {
+          staleJob.completed = true;
+          activeJob = null;
+        }
+      }
+      if (activeJob) {
         emitToIsolated({
           type: "request_error",
           request_id: requestId,
           submitted: false,
           error: "该 Google 标签页仍在处理上一项请求"
         });
+        return;
       }
-      return;
     }
 
     let resolveNetworkComplete;
     const networkCompletePromise = new Promise((resolve) => {
       resolveNetworkComplete = resolve;
+    });
+    let resolveJobDone;
+    const jobDonePromise = new Promise((resolve) => {
+      resolveJobDone = resolve;
     });
 
     let lastActivityAt = Date.now();
@@ -2952,6 +3356,12 @@
       networkText: "",
       citations: [],
       networkDone: false,
+      donePromise: jobDonePromise,
+      wakeWaiters() {
+        try {
+          resolveNetworkComplete(true);
+        } catch (_) {}
+      },
       onNetworkDelta(delta) {
         if (job.cancelled || job.completed || !delta) return;
         lastActivityAt = Date.now();
@@ -3008,6 +3418,21 @@
       }
 
       if (!inputEl) {
+        try {
+          await dismissTransientOverlays(null);
+        } catch (_) {}
+        if (Boolean(document.hidden || document.visibilityState === "hidden")) {
+          await requestBriefTabActivation(260);
+          await sleep(240);
+        }
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          inputEl = findComposerInput();
+          if (inputEl) break;
+          await sleep(220);
+        }
+      }
+
+      if (!inputEl) {
         throw new Error(
           "未在当前页面找到 Gemini Enterprise 对话输入框。请确认已登录并进入对话界面，或在扩展弹窗中点击“页面诊断”。"
         );
@@ -3018,8 +3443,33 @@
       const baselineImageSources = new Set(querySelectorAllDeep("img").map((img) => img.currentSrc || img.src).filter(Boolean));
       const baselineMediaSources = new Set(querySelectorAllDeep("video, audio, source").map((m) => m.currentSrc || m.src).filter(Boolean));
       const baselineDownloadLinks = new Set(querySelectorAllDeep('a[download], a[href^="blob:"], a[href^="data:"]').map((a) => a.href || a.getAttribute("href")).filter(Boolean));
-      const baselineReplies = collectAssistantReplyTexts();
-      const baselineCount = baselineReplies.length;
+      let baselineReplies = collectAssistantReplyTexts();
+      let baselineCount = baselineReplies.length;
+
+      if (!resetChat && expectedSessionId) {
+        const sidMatch = String(window.location.pathname || "").match(/\/(?:r\/session|session|c)\/([^/?#]+)/i);
+        const currentPageSid = sidMatch && sidMatch[1] ? decodeURIComponent(sidMatch[1]).trim() : "";
+        if (currentPageSid !== String(expectedSessionId).trim()) {
+          throw new Error(
+            `ERR_EMPTY_SESSION_FOR_DELTA: 当前页面会话地址 (${currentPageSid || "home"}) 与预期历史会话不一致，已中止裸发增量消息。`
+          );
+        }
+      }
+
+      if (!resetChat && requireExistingHistory && baselineCount === 0 && countRenderedUserTurns() === 0) {
+        if (Boolean(document.hidden || document.visibilityState === "hidden")) {
+          await requestBriefTabActivation(260);
+          await sleep(320);
+          baselineReplies = collectAssistantReplyTexts();
+          baselineCount = baselineReplies.length;
+        }
+        if (baselineCount === 0 && countRenderedUserTurns() === 0) {
+          throw new Error(
+            "ERR_EMPTY_SESSION_FOR_DELTA: 当前页面未加载历史对话记录，已中止裸发增量消息。"
+          );
+        }
+      }
+
       const baselineLastText = baselineCount > 0 ? baselineReplies[baselineCount - 1] : "";
 
       await attachFilesToComposer(attachments, () => {
@@ -3054,6 +3504,7 @@
       filledInputInThisJob = true;
       composerEl = inputEl;
       assertJobActive(job);
+      const baselineIncompleteBanners = countIncompleteResponseBanners();
       job.awaitingRpc = true;
       const sendMethod = await submitComposerWithVerification(
         inputEl,
@@ -3099,29 +3550,21 @@
         Date.now() - startedAt < hardCapMs
       ) {
         assertJobActive(job);
-        // Fast path: if passive network stream sniffer captured and completed the RPC!
-        if (!mediaGenerationMode && job.networkDone && job.networkText.trim()) {
-          const { outImages, outFiles } = await collectNewTurnArtifacts(true);
-          emitRequestComplete({
-            type: "request_complete",
-            request_id: requestId,
-            reply: job.networkText,
-            output_images: outImages,
-            output_files: outFiles,
-            callback_url: callbackUrl || "",
-            citations: job.citations,
-            source: "network_stream",
-            captured_rpc: Boolean(sharedState.lastCapturedRpc),
-            active_model: readDetectedWebModel() || sharedState.lastSelectedModel
-          });
-          return;
+        // Wait a short tick or immediate network completion
+        await (job.networkDone ? sleep(50) : Promise.race([networkCompletePromise, sleep(220)]));
+        assertJobActive(job);
+        if (job.networkDone && !job.networkError) {
+          await sleep(30);
+          assertJobActive(job);
         }
 
-        // Wait a short tick or immediate network completion
-        await (job.networkDone ? sleep(220) : Promise.race([networkCompletePromise, sleep(220)]));
-        assertJobActive(job);
-
         if (!mediaGenerationMode && job.networkDone && job.networkText.trim()) {
+          if (
+            countIncompleteResponseBanners() > baselineIncompleteBanners ||
+            hasTruncatedReplyTail(job.networkText)
+          ) {
+            throw new Error("ERR_GEMINI_INCOMPLETE_RESPONSE: Gemini 网页生成中途中断，未完成本次回复。");
+          }
           const { outImages, outFiles } = await collectNewTurnArtifacts(true);
           emitRequestComplete({
             type: "request_complete",
@@ -3159,6 +3602,8 @@
         const generating = isPageStillGenerating();
         if (generating) {
           lastActivityAt = Date.now();
+        } else if (countIncompleteResponseBanners() > baselineIncompleteBanners) {
+          throw new Error("ERR_GEMINI_INCOMPLETE_RESPONSE: Gemini 网页生成中途中断，未完成本次回复。");
         }
         if (
           (generating || sawDomGrowth || job.networkText.length > 0) &&
@@ -3256,11 +3701,49 @@
       if (activeJob === job) {
         activeJob = null;
       }
+      if (resolveJobDone) {
+        resolveJobDone();
+      }
     }
   }
 
-  function diagnoseCurrentPage() {
+  function hasIdleDraft(input) {
+    if (!readComposerCurrentText(input)) return false;
+    // ProseMirror puts its placeholder in textContent, even on a blank line.
+    const placeholder = input.querySelector?.('span.placeholder.ProseMirror-widget[data-placeholder][contenteditable="false"]');
+    return !placeholder || Boolean(input.innerText?.trim()) ||
+      input.textContent.trim() !== placeholder.textContent.trim();
+  }
+
+  function safeForIdleReload() {
+    if (activeJob || mainAttachmentReassembly.size || mainPromptReassembly.size ||
+        !document.hidden || document.readyState !== "complete" ||
+        isPageStillGenerating() || detectSessionErrorState()) return false;
+    const input = findComposerInput();
+    const scope = input && getComposerRootHost(input);
+    if (!scope || input.disabled || input.readOnly || hasIdleDraft(input) ||
+        composerAttachmentControls().length ||
+        querySelectorAllDeep('input[type="file"]').some(el => el.files?.length) ||
+        querySelectorAllDeep('[aria-busy="true"], [role="progressbar"], progress', scope).length ||
+        querySelectorAllDeep('[aria-modal="true"], dialog[open]').some(isElementVisible)) return false;
+    return collectAssistantReplyTexts().length > 0;
+  }
+
+  function diagnoseCurrentPage({ readinessOnly = false } = {}) {
     const inputEl = findComposerInput();
+    if (readinessOnly) {
+      const sessionErrorDetected = detectSessionErrorState();
+      const checkHistory = Boolean(inputEl) && !sessionErrorDetected;
+      // A rendered user turn already proves history. Avoid serializing every reply.
+      const hasUser = checkHistory && querySelectorAllDeep(USER_TURN_CONTAINER_SELECTORS).some(
+        node => (isElementVisible(node) || isElementRenderedInHiddenTab(node)) && String(node.textContent || "").trim()
+      );
+      return {
+        ok: true, url: window.location.href, title: document.title, hidden: Boolean(document.hidden),
+        inputFound: Boolean(inputEl), sessionErrorDetected, userTurnsCount: Number(hasUser),
+        assistantBlocksCount: checkHistory && !hasUser ? collectAssistantReplyTexts().length : 0
+      };
+    }
     const sendBtn = inputEl ? findSendButton(inputEl) : null;
     const modelTrigger = findModelSelectorTrigger();
     const newChatBtn = findNewChatButton();
@@ -3290,6 +3773,8 @@
       detectedModelLabel: detectedModel || null,
       activeModel: detectedModel || sharedState.lastSelectedModel || null,
       assistantBlocksCount: replies.length,
+      userTurnsCount: countRenderedUserTurns(),
+      sessionErrorDetected: detectSessionErrorState(),
       composerAttachmentsCount: composerAttachmentControls().length,
       capturedRpc: sharedState.lastCapturedRpc
         ? { url: sharedState.lastCapturedRpc.url.slice(0, 120), capturedAt: sharedState.lastCapturedRpc.capturedAt }
@@ -3392,14 +3877,42 @@
     }
 
     if (action === "cancel_request") {
-      if (activeJob && (!payload.request_id || activeJob.requestId === payload.request_id)) {
+      if (callId) {
+        void (async () => {
+          const res = await cancelActiveJobAndSettle(
+            payload.request_id,
+            payload.wait_ms || 3500
+          );
+          emitToIsolated(res, callId);
+        })();
+      } else if (activeJob && (!payload.request_id || activeJob.requestId === payload.request_id)) {
         stopJob(activeJob);
       }
       return;
     }
 
+    if (action === "idle_safe") {
+      let safe = false;
+      try { safe = safeForIdleReload(); } catch (_) {}
+      emitToIsolated({ safe, url: window.location.href }, callId);
+      return;
+    }
+
     if (action === "diagnose") {
-      emitToIsolated(diagnoseCurrentPage(), callId);
+      emitToIsolated(diagnoseCurrentPage(payload), callId);
+      return;
+    }
+
+    if (action === "ping") {
+      emitToIsolated(
+        {
+          ok: true,
+          driverVersion: DRIVER_VERSION,
+          capturedRpc: Boolean(sharedState.lastCapturedRpc),
+          activeModel: sharedState.lastSelectedModel || ""
+        },
+        callId
+      );
       return;
     }
 
@@ -3447,7 +3960,10 @@
     collectVisibleModelOptions,
     ensureWebModelSelected,
     executePromptJob,
+    cancelActiveJobAndSettle,
     collectAssistantReplyTexts,
+    countIncompleteResponseBanners,
+    hasTruncatedReplyTail,
     diagnoseCurrentPage
   };
 

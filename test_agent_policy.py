@@ -248,3 +248,36 @@ def test_subagent_prompt_sync_covers_all_gemini_models_and_tool_reminders():
 
     delta = build_tool_delta_reminder([spawn_tool], has_tool_results=True, parallel_tool_calls=True)
     assert 'independent sub-agent calls' in delta
+
+
+def test_coding_result_only_uses_short_reminder_without_changing_evidence():
+    from tool_calling import CLIENT_TOOL_BOUNDARY, CLIENT_CALL_EXAMPLE
+    builder = ConversationContextBuilder()
+    tools = [shell_tool()]
+    history = [ChatMessage(role="user", content="Audit only")]
+    first = builder.build(history, tools=tools)
+    assert CLIENT_TOOL_BOUNDARY in first.prompt
+    lookup = call('first', 'rg -n pattern')
+    builder.record_completed_turn(session_key="default", sent_history=first.normalized_history,
+        assistant_tool_calls=lookup.tool_calls, tools_fingerprint=first.tools_fingerprint,
+        system_fingerprint=first.system_fingerprint)
+    history += [lookup, ChatMessage(role="tool", content="evidence 中文 123", tool_call_id="first")]
+    delta = builder.build(history, tools=tools)
+    assert delta.strategy_used == "smart_incremental_delta"
+    assert "evidence 中文 123" in delta.prompt and CLIENT_TOOL_BOUNDARY not in delta.prompt
+    assert CLIENT_CALL_EXAMPLE in delta.prompt and "default_api:*" in delta.prompt
+    assert "read-only" in delta.prompt and "yield_time_ms" in delta.prompt
+    serial = builder.build(history, tools=tools, parallel_tool_calls=False)
+    assert "emit one fenced" in serial.prompt and "batch independent" not in serial.prompt
+    for choice in ("required", {"type":"function","function":{"name":"functions.exec_command"}}):
+        forced = builder.build(history, tools=tools, tool_choice=choice)
+        assert CLIENT_TOOL_BOUNDARY in forced.prompt and "MUST" in forced.prompt
+    assert "Do NOT invoke" in builder.build(history, tools=tools, tool_choice="none").prompt
+    changed = copy.deepcopy(tools)
+    changed[0]["function"]["description"] = "New constraints"
+    assert CLIENT_TOOL_BOUNDARY in builder.build(history, tools=changed).prompt
+    assert CLIENT_TOOL_BOUNDARY in builder.build(history + [ChatMessage(role="user",content="New request")], tools=tools).prompt
+    assert CLIENT_TOOL_BOUNDARY in ConversationContextBuilder().build(history,tools=tools).prompt
+    history[-1].content = "Warning: truncated output"
+    truncated = builder.build(history, tools=tools)
+    assert CLIENT_TOOL_BOUNDARY in truncated.prompt and "[Reading checkpoint]" in truncated.prompt

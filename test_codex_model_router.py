@@ -290,3 +290,85 @@ def test_install_router_dry_run_and_apply_preserves_provider_secrets(tmp_path: P
             plist_data = plistlib.loads(plist_file.read_bytes())
             assert plist_data["Label"] == "local.codex-model-router"
             assert plist_data["ProgramArguments"][1].endswith("router.py")
+
+
+def test_router_retries_transient_local_bridge_connection_refused():
+    import socket
+    import time
+    import urllib.error
+
+    class SimpleBridge(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"recovered"}')
+
+    class ReusableHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    started_servers: list[ThreadingHTTPServer] = []
+
+    def delayed_bridge():
+        time.sleep(0.08)
+        srv = ReusableHTTPServer(("127.0.0.1", port), SimpleBridge)
+        started_servers.append(srv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    old_settings = dict(router.SETTINGS)
+    gate_srv = _start_server(router.Handler)
+    try:
+        router.SETTINGS.clear()
+        router.SETTINGS.update(
+            default_upstream="http://127.0.0.1:1/v1",
+            bridge_upstream=f"http://127.0.0.1:{port}/v1",
+            bridge_connect_retry_delays=[0.04, 0.08, 0.15],
+        )
+        threading.Thread(target=delayed_bridge, daemon=True).start()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{gate_srv.server_port}/v1/responses",
+            data=json.dumps({"model": "gemini-4-carbon", "input": "ping"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read())["status"] == "recovered"
+
+        # Exhaustion still surfaces 502 ConnectionRefusedError so Guardian can detect real outages
+        probe2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe2.bind(("127.0.0.1", 0))
+        dead_port = probe2.getsockname()[1]
+        probe2.close()
+        router.SETTINGS["bridge_upstream"] = f"http://127.0.0.1:{dead_port}/v1"
+        router.SETTINGS["bridge_connect_retry_delays"] = [0.01, 0.01]
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{gate_srv.server_port}/v1/responses",
+            data=json.dumps({"model": "gemini-4-carbon", "input": "ping"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            urllib.request.urlopen(bad_req, timeout=5)
+            raise AssertionError("Expected HTTPError 502")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 502
+            err_payload = json.loads(exc.read())
+            exc.close()
+            assert err_payload["type"] == "ConnectionRefusedError"
+    finally:
+        router.SETTINGS.clear()
+        router.SETTINGS.update(old_settings)
+        gate_srv.shutdown()
+        gate_srv.server_close()
+        for srv in started_servers:
+            srv.shutdown()
+            srv.server_close()

@@ -4,17 +4,19 @@ import posixpath
 import re
 
 _SECTION = re.compile(r'\[\[section:[^\]]*\]\]', re.IGNORECASE)
+_IMAGE_CONTROL_TOKEN_RE = re.compile(r'<(?:end|start)_of_image>', re.IGNORECASE)
+_IMAGE_CONTROL_PREFIXES = ('<end_of_image>', '<start_of_image>')
 _PREFIXES = ('[[section:', '[[suggested_questions')
 _SUGGESTIONS = re.compile(r'(?m)^[ \t]*\[\[(?:suggested_questions|section:suggested_questions)\]\]', re.IGNORECASE)
 _FENCE = re.compile(r'^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$')
 _FENCED_SUGGESTIONS = re.compile(
-    r'(?mi)^(?:[ \t]*\[\[(?!suggested_questions\b|section:suggested_questions\b)section:[^\]]*\]\])*[ \t]{0,3}(`{3,}|~{3,})[ \t]*suggested_questions(?=[ \t\r\n]|$)[^\r\n]*(?:\r?\n|$)'
+    r'(?mi)^(?:[ \t]*(?:\[\[(?!suggested_questions\b|section:suggested_questions\b)section:[^\]]*\]\]|<(?:end|start)_of_image>))*[ \t]{0,3}(`{3,}|~{3,})[ \t]*suggested_questions(?=[ \t\r\n]|$)[^\r\n]*(?:\r?\n|$)'
 )
 _ADJOINED_CLOSE_SUGGESTION = re.compile(
-    r'(?mi)(^[ \t]{0,3}`{3}[ \t]*)(?=(?:`{3,}|~{3,})[ \t]*suggested_questions\b|\[\[(?:suggested_questions|section:suggested_questions)\]\])'
+    r'(?mi)(^[ \t]{0,3}`{3}[ \t]*)(?:<(?:end|start)_of_image>[ \t]*)*(?=(?:`{3,}|~{3,})[ \t]*suggested_questions\b|\[\[(?:suggested_questions|section:suggested_questions)\]\])'
 )
 _ADJOINED_CLOSE_SUGGESTION_AFTER_NL = re.compile(
-    r'(?i)(\n[ \t]{0,3}`{3}[ \t]*)(?=(?:`{3,}|~{3,})[ \t]*suggested_questions\b|\[\[(?:suggested_questions|section:suggested_questions)\]\])'
+    r'(?i)(\n[ \t]{0,3}`{3}[ \t]*)(?:<(?:end|start)_of_image>[ \t]*)*(?=(?:`{3,}|~{3,})[ \t]*suggested_questions\b|\[\[(?:suggested_questions|section:suggested_questions)\]\])'
 )
 _FENCE_PREFIX_HOLD_RE = re.compile(r'^[ \t]{0,3}(?:`+|~+)?$')
 _FENCE_OPEN_PREFIX_RE = re.compile(r'^([ \t]{0,3})(`{3,}|~{3,})(.*)$', re.DOTALL)
@@ -78,6 +80,23 @@ def _format_local_file_markdown_link(raw: str) -> str | None:
     return f'[{label}]({target})'
 
 
+def _strip_plain_image_tokens(seg: str, allow_incomplete_tail: bool) -> tuple[str, str]:
+    if not seg:
+        return '', ''
+    cleaned = _IMAGE_CONTROL_TOKEN_RE.sub('', seg)
+    if not allow_incomplete_tail or not cleaned:
+        return cleaned, ''
+    max_k = min(len(cleaned), max(len(p) for p in _IMAGE_CONTROL_PREFIXES) - 1)
+    lowered = cleaned.lower()
+    for k in range(max_k, 0, -1):
+        tail = lowered[-k:]
+        if any(p.startswith(tail) for p in _IMAGE_CONTROL_PREFIXES):
+            return cleaned[:-k], cleaned[-k:]
+    if cleaned.endswith('['):
+        return cleaned[:-1], '['
+    return cleaned, ''
+
+
 def _scan_line_backticks(line: str, allow_incomplete_tail: bool) -> tuple[str, str]:
     if not line:
         return '', ''
@@ -87,18 +106,16 @@ def _scan_line_backticks(line: str, allow_incomplete_tail: bool) -> tuple[str, s
     while i < n:
         tick_pos = line.find('`', i)
         if tick_pos == -1:
-            if allow_incomplete_tail and line.endswith('['):
-                out.append(line[i:-1])
-                return ''.join(out), '['
-            out.append(line[i:])
-            return ''.join(out), ''
+            plain, held = _strip_plain_image_tokens(line[i:], allow_incomplete_tail)
+            out.append(plain)
+            return ''.join(out), held
         j = tick_pos
         while j < n and line[j] == '`':
             j += 1
         tick_len = j - tick_pos
         if j == n and allow_incomplete_tail:
             hold_start = tick_pos - 1 if (tick_pos > i and line[tick_pos - 1] == '[') else tick_pos
-            out.append(line[i:hold_start])
+            out.append(_IMAGE_CONTROL_TOKEN_RE.sub('', line[i:hold_start]))
             return ''.join(out), line[hold_start:]
         k = j
         matched = False
@@ -107,9 +124,10 @@ def _scan_line_backticks(line: str, allow_incomplete_tail: bool) -> tuple[str, s
             if c_start == -1:
                 if allow_incomplete_tail:
                     hold_start = tick_pos - 1 if (tick_pos > i and line[tick_pos - 1] == '[') else tick_pos
-                    out.append(line[i:hold_start])
+                    out.append(_IMAGE_CONTROL_TOKEN_RE.sub('', line[i:hold_start]))
                     return ''.join(out), line[hold_start:]
-                out.append(line[i:j])
+                out.append(_IMAGE_CONTROL_TOKEN_RE.sub('', line[i:tick_pos]))
+                out.append(line[tick_pos:j])
                 i = j
                 matched = True
                 break
@@ -118,23 +136,57 @@ def _scan_line_backticks(line: str, allow_incomplete_tail: bool) -> tuple[str, s
                 c_end += 1
             if c_end == n and allow_incomplete_tail:
                 hold_start = tick_pos - 1 if (tick_pos > i and line[tick_pos - 1] == '[') else tick_pos
-                out.append(line[i:hold_start])
+                out.append(_IMAGE_CONTROL_TOKEN_RE.sub('', line[i:hold_start]))
                 return ''.join(out), line[hold_start:]
             if c_end - c_start == tick_len:
                 if tick_len == 1 and not (tick_pos > 0 and line[tick_pos - 1] == '['):
-                    out.append(line[i:tick_pos])
+                    out.append(_IMAGE_CONTROL_TOKEN_RE.sub('', line[i:tick_pos]))
                     repl = _format_local_file_markdown_link(line[j:c_start])
                     out.append(repl if repl is not None else line[tick_pos:c_end])
                 else:
-                    out.append(line[i:c_end])
+                    out.append(_IMAGE_CONTROL_TOKEN_RE.sub('', line[i:tick_pos]))
+                    out.append(line[tick_pos:c_end])
                 i = c_end
                 matched = True
                 break
             k = c_end
         if not matched:
-            out.append(line[i:])
+            out.append(_IMAGE_CONTROL_TOKEN_RE.sub('', line[i:]))
             return ''.join(out), ''
     return ''.join(out), ''
+
+
+def _is_potential_closing_fence_line(buf: str, fence: str) -> bool:
+    s = buf.rstrip('\r')
+    if len(s) > 128:
+        return False
+    m_lead = re.match(r'^[ \t]{0,3}', s)
+    rest = s[m_lead.end() :] if m_lead else s
+    if not rest:
+        return True
+    ch = fence[0]
+    j = 0
+    while j < len(rest) and rest[j] == ch:
+        j += 1
+    if j == 0:
+        return False
+    if j == len(rest):
+        return True
+    if j < len(fence):
+        return False
+    after_ticks = rest[j:].lstrip(' \t')
+    if not after_ticks:
+        return True
+    after_tokens = re.sub(
+        r'^(?:<(?:end|start)_of_image>[ \t]*)+',
+        '',
+        after_ticks,
+        flags=re.IGNORECASE,
+    )
+    if not after_tokens:
+        return True
+    low = after_tokens.lower()
+    return any(p.startswith(low) for p in _IMAGE_CONTROL_PREFIXES)
 
 
 class _LocalFileLinkStream:
@@ -142,6 +194,7 @@ class _LocalFileLinkStream:
         self._fence = ''
         self._in_opening_fence_line = False
         self._fence_line = ''
+        self._fence_hold_active = False
         self._at_line_start = True
         self._buf = ''
 
@@ -149,8 +202,17 @@ class _LocalFileLinkStream:
         if not seg:
             return ''
         if self._fence:
-            if not self._in_opening_fence_line and len(self._fence_line) < 128:
-                self._fence_line += seg[: 128 - len(self._fence_line)]
+            if self._in_opening_fence_line:
+                return seg
+            if self._fence_hold_active:
+                cand = self._fence_line + seg
+                if _is_potential_closing_fence_line(cand, self._fence):
+                    self._fence_line = cand
+                    return ''
+                self._fence_hold_active = False
+                out = cand
+                self._fence_line = ''
+                return out
             return seg
         self._buf += seg
         if self._at_line_start:
@@ -172,8 +234,16 @@ class _LocalFileLinkStream:
             if self._in_opening_fence_line:
                 self._in_opening_fence_line = False
                 self._fence_line = ''
-            else:
-                m_close = _FENCE.match(self._fence_line.rstrip('\r'))
+                self._fence_hold_active = True
+                return '\n'
+            held = self._fence_line
+            was_holding = self._fence_hold_active
+            self._fence_line = ''
+            self._fence_hold_active = True
+            if was_holding:
+                has_cr = held.endswith('\r')
+                cleaned_close = _IMAGE_CONTROL_TOKEN_RE.sub('', held[:-1] if has_cr else held)
+                m_close = _FENCE.match(cleaned_close)
                 if (
                     m_close
                     and m_close[1][0] == self._fence[0]
@@ -181,8 +251,10 @@ class _LocalFileLinkStream:
                     and not m_close[2].strip()
                 ):
                     self._fence = ''
+                    self._fence_hold_active = False
                     self._at_line_start = True
-                self._fence_line = ''
+                    return cleaned_close + ('\r\n' if has_cr else '\n')
+                return held + '\n'
             return '\n'
         if self._at_line_start:
             m_open = _FENCE.match(self._buf.rstrip('\r'))
@@ -190,6 +262,7 @@ class _LocalFileLinkStream:
                 self._fence = m_open[1]
                 self._in_opening_fence_line = False
                 self._fence_line = ''
+                self._fence_hold_active = True
                 out, self._buf = self._buf + '\n', ''
                 return out
         emitted, _ = _scan_line_backticks(self._buf, allow_incomplete_tail=False)
@@ -218,11 +291,32 @@ class _LocalFileLinkStream:
         return ''.join(out)
 
     def finish(self) -> str:
+        if self._fence:
+            out = ''
+            if self._fence_hold_active and self._fence_line:
+                has_cr = self._fence_line.endswith('\r')
+                cleaned_close = _IMAGE_CONTROL_TOKEN_RE.sub(
+                    '', self._fence_line[:-1] if has_cr else self._fence_line
+                )
+                m_close = _FENCE.match(cleaned_close)
+                if (
+                    m_close
+                    and m_close[1][0] == self._fence[0]
+                    and len(m_close[1]) >= len(self._fence)
+                    and not m_close[2].strip()
+                ):
+                    self._fence = ''
+                    self._fence_hold_active = False
+                    out = cleaned_close + ('\r' if has_cr else '')
+                else:
+                    out = self._fence_line
+                self._fence_line = ''
+            if self._buf:
+                out += self._buf
+                self._buf = ''
+            return out
         if not self._buf:
             return ''
-        if self._fence:
-            out, self._buf = self._buf, ''
-            return out
         m_open = _FENCE.match(self._buf.rstrip('\r')) if self._at_line_start else None
         if m_open:
             self._fence = m_open[1]
@@ -234,7 +328,7 @@ class _LocalFileLinkStream:
 
 
 def linkify_local_files(text: str) -> str:
-    if not text or '`' not in text:
+    if not text or ('`' not in text and '<' not in text):
         return text
     stream = _LocalFileLinkStream()
     return stream.feed(text) + stream.finish()
@@ -243,7 +337,7 @@ def linkify_local_files(text: str) -> str:
 def _fence_after(text, fence='', line=''):
     lines = (line + text).split('\n')
     for completed in lines[:-1]:
-        cleaned = _SECTION.sub('', completed.rstrip('\r'))
+        cleaned = _IMAGE_CONTROL_TOKEN_RE.sub('', _SECTION.sub('', completed.rstrip('\r')))
         match = _FENCE.match(cleaned)
         if match:
             marker, info = match[1], match[2].strip()
@@ -264,7 +358,7 @@ def _find_top_level_suggestion(text, fence='', line=''):
             break
     for match in _FENCED_SUGGESTIONS.finditer(text):
         current_fence, prefix = _fence_after(text[:match.start()], fence, line)
-        if not current_fence and not _SECTION.sub('', prefix).strip():
+        if not current_fence and not _IMAGE_CONTROL_TOKEN_RE.sub('', _SECTION.sub('', prefix)).strip():
             cand = (match.start(), match.end(), match[1])
             if best is None or cand[0] < best[0]:
                 best = cand
@@ -277,7 +371,7 @@ def _is_potential_suggestion_line(line_tail: str) -> bool:
     if not line_tail or '\n' in line_tail or len(line_tail) > 128:
         return False
     stripped_sec = re.sub(
-        r'^(?:[ \t]*\[\[(?!suggested_questions\b|section:suggested_questions\b)section:[^\]]*\]\])+',
+        r'^(?:[ \t]*(?:\[\[(?!suggested_questions\b|section:suggested_questions\b)section:[^\]]*\]\]|<(?:end|start)_of_image>))+',
         '',
         line_tail,
         flags=re.IGNORECASE,
@@ -317,7 +411,7 @@ def _clean_web_decorations(text: str) -> str:
     for raw_line in lines:
         stripped_eol = raw_line.rstrip('\r\n')
         if skip_suggestion_fence:
-            m = _FENCE.match(stripped_eol)
+            m = _FENCE.match(_IMAGE_CONTROL_TOKEN_RE.sub('', stripped_eol))
             if (
                 m
                 and m[1][0] == skip_suggestion_fence[0]
@@ -332,7 +426,7 @@ def _clean_web_decorations(text: str) -> str:
             re.IGNORECASE,
         ):
             break
-        cleaned_line = _SECTION.sub('', stripped_eol)
+        cleaned_line = _IMAGE_CONTROL_TOKEN_RE.sub('', _SECTION.sub('', stripped_eol))
         m = _FENCE.match(cleaned_line)
         if not outer_fence:
             if m and re.match(r'^suggested_questions(?:\b|$)', m[2].strip(), re.IGNORECASE):
@@ -347,6 +441,12 @@ def _clean_web_decorations(text: str) -> str:
             and not m[2].strip()
         ):
             outer_fence = ''
+            raw_line = re.sub(
+                r'^([ \t]{0,3}(?:`{3,}|~{3,})[ \t]*)(?:<(?:end|start)_of_image>[ \t]*)+(\r?\n?)$',
+                r'\1\2',
+                raw_line,
+                flags=re.IGNORECASE,
+            )
         kept.append(raw_line)
     return _SECTION.sub('\n\n', ''.join(kept))
 
@@ -407,7 +507,8 @@ class WebTextFilter:
                     + re.escape(self.skip_suggestion_fence[0])
                     + '{'
                     + str(len(self.skip_suggestion_fence))
-                    + r',}[ \t]*\r?\n'
+                    + r',}[ \t]*(?:<(?:end|start)_of_image>[ \t]*)*\r?\n',
+                    re.IGNORECASE,
                 )
                 close_match = close_re.search(text)
                 if not close_match:

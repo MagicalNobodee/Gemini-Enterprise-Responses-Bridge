@@ -224,14 +224,12 @@ def extract_text_content(content: Optional[Union[str, List[Any]]]) -> str:
     return str(content)
 
 
-_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
-
-
 def estimate_tokens(text: str) -> int:
     """Gemini CLI-style conservative estimate; not Google usage or billing."""
     if not text:
         return 0
-    non_ascii = len(_NON_ASCII_RE.findall(text))
+    # Count Unicode code points without creating a list of every non-ASCII character.
+    non_ascii = 0 if text.isascii() else len(text) - len(text.encode("ascii", "ignore"))
     return max(1, int(non_ascii * 1.5 + (len(text) - non_ascii) / 4))
 
 
@@ -327,7 +325,15 @@ def build_chat_completion_chunk(
 # Web Model Selection Registry & Shorthand Resolver
 # ---------------------------------------------------------------------------
 
+_WEB_ELEMENT_NAMES = ("helium", "neon", "hydrogen")
+
 WEB_MODEL_ALIASES: Dict[str, str] = {
+    # The UI omits the version prefix used in local model IDs.
+    **{
+        prefix + name: name
+        for name in _WEB_ELEMENT_NAMES
+        for prefix in ("", "gemini-", "gemini", "4-", "4", "gemini-4-", "gemini4", "4.0", "gemini4.0")
+    },
     # Gemini Auto (explicitly switch web UI selector back to Auto)
     "gemini-auto": "auto",
     "web-auto": "auto",
@@ -358,13 +364,12 @@ WEB_MODEL_ALIASES: Dict[str, str] = {
     "4.0-carbon": "4-carbon",
     "4carbon": "4-carbon",
     "carbon": "4-carbon",
-    # Gemini 3.8 Flash
-    "gemini-3.8-flash": "3.8-flash",
-    "gemini3.8flash": "3.8-flash",
-    "gemini-3.8flash": "3.8-flash",
-    "3.8-flash": "3.8-flash",
-    "3.8flash": "3.8-flash",
-    "3.8": "3.8-flash",
+    **{
+        alias: f"{v}-flash"
+        for v in ("3.8", "3.7", "3.5")
+        for alias in (f"gemini-{v}-flash", f"gemini{v}flash", f"gemini-{v}flash",
+                      f"{v}-flash", f"{v}flash", v)
+    },
     # Gemini 2.5 Pro
     "gemini-2.5-pro": "2.5-pro",
     "gemini2.5pro": "2.5-pro",
@@ -461,7 +466,7 @@ def resolve_target_web_model(model_name: Optional[str]) -> Optional[str]:
     Returns:
         - `"4-carbon"` by default when model is omitted or uses a legacy placeholder (`gemini-enterprise-web`)
         - `None` when using official GCloud upstream (`gemini-enterprise-gcloud`)
-        - Canonical web model key (`"3.1-pro"`, `"4-argon"`, `"4-carbon"`, `"3.8-flash"`, `"2.5-pro"`, `"2.5-flash"`)
+        - Canonical web model key from WEB_MODEL_ALIASES
         - Or a clean custom UI label for pass-through models (`gemini-web:<label>` or future Gemini versions)
     """
     base_model, _ = parse_model_and_session(model_name)
@@ -551,4 +556,17 @@ AVAILABLE_MODELS: List[Dict[str, Any]] = [
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
     },
+    *[
+        {
+            "id": f"gemini-{key}",
+            "object": "model",
+            "created": 1735689600,
+            "owned_by": "google-enterprise-bridge",
+            "description": f"Auto-select Gemini {label} in Gemini Enterprise web UI",
+        }
+        for key, label in (
+            ("3.7-flash", "3.7 Flash"), ("3.5-flash", "3.5 Flash"), ("2.5-pro", "2.5 Pro"),
+            *((f"4-{name}", name.title()) for name in _WEB_ELEMENT_NAMES),
+        )
+    ],
 ]

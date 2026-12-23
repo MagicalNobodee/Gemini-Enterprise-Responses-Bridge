@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -157,6 +158,36 @@ def normalize_tools(raw_tools: list) -> tuple[list, dict]:
     return tools, mapping
 
 
+_FERNET_TOKEN_RE = re.compile(r"gAAAAAB[A-Za-z0-9_-]{33,}={0,2}")
+
+
+def _is_opaque_encrypted_blob(value: str) -> bool:
+    stripped = value.strip()
+    return bool(stripped) and bool(_FERNET_TOKEN_RE.fullmatch(stripped))
+
+
+def _format_web_search_call(item: dict) -> str:
+    action = item.get("action") if isinstance(item.get("action"), dict) else {}
+    act_type = str(action.get("type") or "").strip()
+    query = action.get("query")
+    queries = action.get("queries")
+    url = action.get("url")
+    pattern = action.get("pattern")
+    if isinstance(query, str) and query.strip():
+        return f"[Web search: {query.strip()}]"
+    if isinstance(queries, list):
+        joined = ", ".join(str(q).strip() for q in queries if str(q).strip())
+        if joined:
+            return f"[Web search: {joined}]"
+    if act_type == "open_page" and isinstance(url, str) and url.strip():
+        return f"[Web search opened page: {url.strip()}]"
+    if act_type == "find_in_page":
+        details = " in ".join(x.strip() for x in (pattern, url) if isinstance(x, str) and x.strip())
+        if details:
+            return f"[Web search find: {details}]"
+    return "[Web search completed.]"
+
+
 def content_parts(content: Any) -> Any:
     if isinstance(content, str):
         return content
@@ -240,6 +271,20 @@ def content_parts(content: Any) -> Any:
             if mime:
                 vid_obj["mime_type"] = mime
             parts.append(vid_obj)
+        elif kind == "encrypted_content":
+            raw_enc = part.get("encrypted_content")
+            if raw_enc is None and "text" in part:
+                raw_enc = part.get("text")
+            if raw_enc is None:
+                continue
+            if not isinstance(raw_enc, str):
+                raise ResponsesError("encrypted_content 必须是文字。")
+            if not raw_enc:
+                continue
+            if _is_opaque_encrypted_blob(raw_enc):
+                parts.append({"type": "text", "text": "[Encrypted message content omitted]"})
+            else:
+                parts.append({"type": "text", "text": raw_enc})
         elif kind == "refusal":
             parts.append(part)
         else:
@@ -262,19 +307,50 @@ def input_messages(items: Any, mapping: dict, store: ResponseStore, tenant_id: s
             if role not in {"user", "assistant", "system", "developer"}:
                 raise ResponsesError(f"不支持消息角色：{role}")
             messages.append(ChatMessage(role=role, content=content_parts(item.get("content", ""))))
+        elif kind == "agent_message":
+            parsed_content = content_parts(item.get("content", ""))
+            author = item.get("author") if isinstance(item.get("author"), str) else ""
+            recipient = item.get("recipient") if isinstance(item.get("recipient"), str) else ""
+            preview_text = ChatMessage(role="user", content=parsed_content).text_content().strip()
+            header = ""
+            if author or recipient:
+                route = f"from {author or 'agent'}" + (f" to {recipient}" if recipient else "")
+                if not preview_text or ("Sender:" not in preview_text and "Message Type:" not in preview_text):
+                    header = f"[Agent message {route}]"
+            if header:
+                if isinstance(parsed_content, list):
+                    parsed_content = [{"type": "text", "text": header}, *parsed_content]
+                elif isinstance(parsed_content, str):
+                    parsed_content = f"{header}\n{parsed_content}".strip()
+                else:
+                    parsed_content = header
+            elif not preview_text and not (isinstance(parsed_content, list) and parsed_content):
+                parsed_content = "[Agent message]"
+            messages.append(ChatMessage(role="user", content=parsed_content))
         elif kind in {"function_call", "custom_tool_call"}:
             name = item.get("name", "")
             if item.get("namespace"):
                 name = f'{item["namespace"]}.{name}'
             args = item.get("arguments", "{}") if kind == "function_call" else json.dumps({"input": item.get("input", "")}, ensure_ascii=False)
             messages.append(ChatMessage(role="assistant", tool_calls=[{"id": item.get("call_id"), "type": "function", "function": {"name": name, "arguments": args}}]))
-        elif kind in {"function_call_output", "custom_tool_call_output"}:
-            output = item.get("output", "")
-            if isinstance(output, list):
-                output = content_parts(output)
-            elif not isinstance(output, str):
-                output = json.dumps(output, ensure_ascii=False)
-            messages.append(ChatMessage(role="tool", content=output, tool_call_id=item.get("call_id")))
+        elif kind in {"local_shell_call", "tool_search_call"}:
+            raw_payload = item.get("action") if kind == "local_shell_call" else item.get("arguments", {})
+            args = raw_payload if isinstance(raw_payload, str) else json.dumps(raw_payload if raw_payload is not None else {}, ensure_ascii=False)
+            tool_name = "local_shell" if kind == "local_shell_call" else "tool_search"
+            call_id = item.get("call_id") or item.get("id")
+            messages.append(ChatMessage(role="assistant", tool_calls=[{"id": call_id, "type": "function", "function": {"name": tool_name, "arguments": args}}]))
+        elif kind in {"function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_search_output"}:
+            raw_out = item.get("output") if "output" in item else item.get("tools", "")
+            if isinstance(raw_out, list) and kind in {"function_call_output", "custom_tool_call_output"}:
+                output = content_parts(raw_out)
+            elif isinstance(raw_out, str):
+                output = raw_out
+            else:
+                output = json.dumps(raw_out, ensure_ascii=False)
+            call_id = item.get("call_id") or item.get("id")
+            messages.append(ChatMessage(role="tool", content=output, tool_call_id=call_id))
+        elif kind == "web_search_call":
+            messages.append(ChatMessage(role="assistant", content=_format_web_search_call(item)))
         elif kind == "image_generation_call":
             messages.append(ChatMessage(role="assistant", content="[Image generated successfully.]"))
         elif kind == "reasoning":
@@ -438,7 +514,8 @@ def prepare_request(
 def output_call(call: dict, mapping: dict) -> dict:
     fn = call.get("function", {})
     spec = mapping.get(fn.get("name"), {"type": "function", "name": fn.get("name", "")})
-    result = {"id": "fc_" + uuid.uuid4().hex, "call_id": call.get("id") or "call_" + uuid.uuid4().hex,
+    prefix = "ctc_" if spec["type"] == "custom" else "fc_"
+    result = {"id": prefix + uuid.uuid4().hex, "call_id": call.get("id") or "call_" + uuid.uuid4().hex,
               "type": "custom_tool_call" if spec["type"] == "custom" else "function_call",
               "status": "completed", "name": spec["name"]}
     if spec["type"] == "image_generation":

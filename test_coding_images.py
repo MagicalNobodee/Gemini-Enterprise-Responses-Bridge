@@ -242,3 +242,74 @@ def test_long_normal_multimodal_chat_incremental_and_rebuild_over_ten_images():
         assert res.status_code == 400
         assert '一次请求最多上传 10 个附件' in res.text
         assert not commands
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_over_ten_view_image_tool_outputs_caps_to_ten_without_bricking_thread(stream):
+    view_tools = [
+        {'type': 'function', 'name': 'view_image', 'parameters': {'type': 'object'}},
+        *TOOLS,
+    ]
+    batch_calls = ''.join(
+        '```codex_tool_call\n'
+        + json.dumps({'name': 'view_image', 'arguments': {'path': f'/tmp/f_{idx:02d}.png'}})
+        + '\n```\n'
+        for idx in range(18)
+    )
+    with browser([batch_calls, 'Inspected latest 10 frames.', 'Final QA summary ready.'], auto_reset_new_chat=True) as (client, commands):
+        first = client.post('/v1/responses', json={
+            'input': [{'role': 'user', 'content': 'Inspect extracted video frames.'}],
+            'tools': view_tools,
+        }).json()
+        assert len(first['output']) == 18
+
+        tool_outputs = [
+            {
+                'type': 'function_call_output',
+                'call_id': call_item['call_id'],
+                'output': [{'type': 'input_text', 'text': f'Frame {idx}'}, image(16 + idx)],
+            }
+            for idx, call_item in enumerate(first['output'])
+        ]
+        delegation_followup = {
+            'type': 'function_call_output',
+            'call_id': 'fco_delegation_followup',
+            'output': '<codex_delegation><input>Skip extra frames and report final QA conclusions.</input></codex_delegation>',
+        }
+        second = client.post('/v1/responses', json={
+            'previous_response_id': first['id'],
+            'tools': view_tools,
+            'stream': stream,
+            'input': [*tool_outputs, delegation_followup],
+        })
+        assert second.status_code == 200
+        second_payload = packets(second.text)[-1]['response'] if stream else second.json()
+        assert second_payload['status'] == 'completed'
+
+        third = client.post('/v1/responses', json={
+            'previous_response_id': second_payload['id'],
+            'tools': view_tools,
+            'input': [{'role': 'user', 'content': 'Confirm audio loudness check too.'}],
+        })
+        assert third.status_code == 200
+        _, second_cmd, third_cmd = commands
+        atts = second_cmd['attachments']
+        assert len(atts) == 10
+        assert len({a['name'] for a in atts}) == 10
+        assert not second_cmd['reset_chat']
+        assert second_cmd['prompt'].count('[Historical image reference ') == 8
+        assert second_cmd['prompt'].count('[Image attachment ') == 10
+        assert not third_cmd.get('attachments')
+        assert not third_cmd['reset_chat']
+
+
+def test_failed_over_ten_user_turn_does_not_brick_subsequent_user_followup():
+    failed_turn_msg = {'role': 'user', 'content': [{'type': 'input_text', 'text': '11 fresh images'}] + [image(80 + i) for i in range(11)]}
+    followup_msg = {'role': 'user', 'content': [{'type': 'input_text', 'text': 'Use only these 2 instead'}] + [image(100 + i) for i in range(2)]}
+    with browser(['Recovered cleanly with 2 new + 8 recent.'], auto_reset_new_chat=True) as (client, commands):
+        res = client.post('/v1/responses', json={'input': [failed_turn_msg, followup_msg], 'tools': TOOLS})
+        assert res.status_code == 200
+        atts = commands[0]['attachments']
+        assert len(atts) == 10
+        assert len({a['name'] for a in atts}) == 10
+        assert commands[0]['prompt'].count('[Historical image reference ') == 3

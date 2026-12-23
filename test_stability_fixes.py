@@ -391,3 +391,360 @@ def test_system_diagnostic_reads_conflict_reason_and_turn1_retry_notice():
         assert commands[-1]['reset_chat'] is True
         assert '[Retry Notice — Previous Reply Had a Format Error; Please Rewrite]' in commands[-1]['prompt']
         assert "exec_command('python3 -c" in commands[-1]['prompt']
+
+
+def test_pre_tool_commentary_hold_eliminates_orphan_bubbles_and_streams_long_prose():
+    ticks = '\u0060' * 3
+    resp_tools = [{'type': 'function', 'name': 'exec_command', 'parameters': {'type': 'object'}}]
+    broken_with_commentary = (
+        '我先查看目录与核心配置。\n[[section:查看目录配置]]\n'
+        + ticks + 'codex_tool_call\n{"name": "exec_command", "arguments": {"cmd": "ls"'
+    )
+    valid_with_commentary = (
+        '我先查看目录与核心配置。\n[[section:查看目录配置]]\n'
+        + ticks + 'codex_tool_call\n{"name": "exec_command", "arguments": {"cmd": "ls"}}\n' + ticks + '\n'
+    )
+    with browser([broken_with_commentary, valid_with_commentary]) as (client, _):
+        failed = client.post('/v1/responses', json={'input': 'inspect', 'tools': resp_tools, 'stream': True})
+        failed_events = packets(failed.text)
+        assert failed_events[-1]['type'] == 'response.failed'
+        assert not any(e['type'] in {'response.output_item.added', 'response.output_text.delta'} for e in failed_events)
+
+        ok = client.post('/v1/responses', json={'input': 'inspect2', 'tools': resp_tools, 'stream': True})
+        ok_events = packets(ok.text)
+        assert ok_events[-1]['type'] == 'response.completed'
+        final_out = ok_events[-1]['response']['output']
+        assert final_out[0]['type'] == 'message'
+        assert final_out[0]['content'][0]['text'].strip() == '我先查看目录与核心配置。'
+        assert final_out[1]['type'] == 'function_call'
+
+    long_prose = '这是一段完整的长篇最终中文说明，不包含任何工具调用。' * 50
+    proc = ToolStreamProcessor(tools())
+    live_chunks = []
+    for i in range(0, len(long_prose), 64):
+        live_chunks.extend(proc.feed(long_prose[i : i + 64]))
+    assert len(''.join(live_chunks)) > 400
+    tail, parsed = proc.finalize()
+    assert ''.join(live_chunks + tail) == long_prose
+    assert parsed.content == long_prose
+
+
+def test_adjoined_tool_fences_markdown_escaped_json_and_macos_read_bins():
+    ticks = '\u0060' * 3
+    esc_tick = '\\\u0060'
+    adjoined_two_calls = (
+        '同时读取两个文件。\n[[section:并行读取文件]]\n'
+        + ticks + 'codex_tool_call\n'
+        + '{"name": "functions.exec_command", "arguments": {"cmd": "mdfind kMDItemFSName == \'foo\\*bar\' && mdls README.md"}}\n'
+        + ticks + ticks + 'codex_tool_call\n'
+        + '{"name": "functions.exec\\_command", "arguments": {"cmd": "file a\\_b.bin && otool -L /usr/bin/true && nm -g /usr/bin/true"}}\n'
+        + (esc_tick * 3) + ' ---<end_of_image>\u200b\n'
+    )
+    parsed = parse_assistant_output(adjoined_two_calls, tools())
+    assert len(parsed.tool_calls) == 2
+    assert json.loads(parsed.tool_calls[0]['function']['arguments'])['cmd'] == "mdfind kMDItemFSName == 'foo*bar' && mdls README.md"
+    assert json.loads(parsed.tool_calls[1]['function']['arguments'])['cmd'] == 'file a_b.bin && otool -L /usr/bin/true && nm -g /usr/bin/true'
+
+    valid_regex = call(r"rg -n '2\.8\.8' a_b.py")
+    assert json.loads(parse_assistant_output(valid_regex, tools()).tool_calls[0]['function']['arguments'])['cmd'] == r"rg -n '2\.8\.8' a_b.py"
+
+    for still_invalid in [
+        ticks + 'codex_tool_call\n{"name": "functions.exec\\_command", "arguments": {"cmd": "ls"',
+        ticks + 'codex_tool_call\n{"name": "functions.exec_command", "arguments": {"cmd": "ls"}}\n' + '\u0060' * 4,
+    ]:
+        with pytest.raises(ToolProtocolError):
+            parse_assistant_output(still_invalid, tools())
+
+
+def rtools(name='functions.exec_command'):
+    return [{'type': 'function', 'name': name, 'parameters': {'type': 'object'}}]
+
+
+@pytest.mark.parametrize('stream', [True, False])
+def test_mid_response_abort_and_truncated_section_auto_reprompt_in_same_turn(stream):
+    from config import BridgeSettings
+    assert BridgeSettings().max_auto_retries == 2
+
+    truncated_section = '我更新网关槽位同步与重复插件会话迁移顺序。\n\n[[section:写入网关会话'
+    with pytest.raises(ToolProtocolError):
+        parse_assistant_output(truncated_section, tools())
+
+    clean_tool_reply = (
+        '我更新网关槽位同步与重复插件会话迁移顺序。\n[[section:写入网关会话]]\n'
+        + call('git status --short')
+    )
+    with browser(
+        [
+            '第一轮已完成排查。',
+            truncated_section,
+            clean_tool_reply,
+        ],
+        max_auto_retries=2,
+    ) as (client, commands):
+        common = {'model': 'gemini-4-carbon', 'prompt_cache_key': 'auto-reprompt-sec', 'tools': rtools()}
+        first = client.post('/v1/responses', json={**common, 'input': '先排查问题'}).json()
+        assert first['status'] == 'completed'
+
+        history = [
+            {'role': 'user', 'content': '先排查问题'},
+            *first['output'],
+            {'role': 'user', 'content': '彻底修复'},
+        ]
+        res = client.post('/v1/responses', json={**common, 'input': history, 'stream': stream})
+        assert res.status_code == 200
+        if stream:
+            evts = packets(res.text)
+            assert evts[-1]['type'] == 'response.completed'
+            streamed_txt = ''.join(e['delta'] for e in evts if e['type'] == 'response.output_text.delta')
+            assert '[[section:写入网关会话' not in streamed_txt
+            out_items = evts[-1]['response']['output']
+        else:
+            body = res.json()
+            assert body['status'] == 'completed'
+            out_items = body['output']
+
+        fn_calls = [item for item in out_items if item.get('type') == 'function_call']
+        assert len(fn_calls) == 1
+        assert json.loads(fn_calls[0]['arguments'])['cmd'] == 'git status --short'
+        # Attempt 1 sent normal delta; Attempt 2 auto-sent same-chat Retry Notice without resetting chat!
+        assert len(commands) == 3
+        assert commands[1]['reset_chat'] is False
+        assert commands[2]['reset_chat'] is False
+        assert '[Retry Notice — Ignore Incomplete Previous Attempt]' in commands[2]['prompt']
+
+
+def test_double_mid_turn_failure_escalates_to_clean_chat_rebuild_automatically():
+    with browser(
+        [
+            '第一轮正常回复。',
+            {'type': 'request_error', 'submitted': True, 'error': 'ERR_GEMINI_INCOMPLETE_RESPONSE: Gemini 网页生成中途中断，未完成本次回复。'},
+            '```codex_tool_call\n{"name":"functions.exec_command","arguments":{"cmd":"ls"',
+            '重建干净会话后一次性完整回复。',
+        ],
+        max_auto_retries=2,
+    ) as (client, commands):
+        common = {'model': 'gemini-4-carbon', 'prompt_cache_key': 'auto-escalate-rebuild', 'tools': rtools()}
+        first = client.post('/v1/responses', json={**common, 'input': 'KEEP_HISTORY_ANCHOR'}).json()
+        history = [
+            {'role': 'user', 'content': 'KEEP_HISTORY_ANCHOR'},
+            *first['output'],
+            {'role': 'user', 'content': '继续完成修复'},
+        ]
+        res = client.post('/v1/responses', json={**common, 'input': history, 'stream': True})
+        evts = packets(res.text)
+        assert evts[-1]['type'] == 'response.completed'
+        final_txt = ''.join(e['delta'] for e in evts if e['type'] == 'response.output_text.delta')
+        assert final_txt == '重建干净会话后一次性完整回复。'
+        assert len(commands) == 4
+        # Retry 1 stays in same chat; Retry 2 escalates to reset_chat=True with full packed history!
+        assert commands[2]['reset_chat'] is False
+        assert '[Retry Notice — Ignore Incomplete Previous Attempt]' in commands[2]['prompt']
+        assert commands[3]['reset_chat'] is True
+        assert 'KEEP_HISTORY_ANCHOR' in commands[3]['prompt']
+
+
+def test_long_streamed_prose_cutoff_seamlessly_continues_without_duplication(tmp_path):
+    from fastapi.testclient import TestClient
+    from config import BridgeSettings
+    from server import create_app
+
+    part1 = ('这是一段超过八百字阈值的详细中文说明，用于验证流式输出中途截断后的无缝续写能力。' * 26) + '关键锚点结尾片段：第1阶段已完成，接下来进入'
+    overlap_tail = '关键锚点结尾片段：第1阶段已完成，接下来进入'
+    part2 = '第2阶段的网关重启与健康检查，确保所有指标全部恢复正常。'
+
+    app = create_app(
+        BridgeSettings(
+            auto_export_extension=False,
+            auto_spawn_tabs=False,
+            max_auto_retries=2,
+            generated_dir=str(tmp_path),
+            response_store_dir=str(tmp_path / 'store'),
+        )
+    )
+    hub = app.state.hub
+    hub.register_http_client('cont-worker', tab_id=9, tab_url='https://vertexaisearch.cloud.google.com/u/1/home')
+    seen_prompts = []
+    call_idx = 0
+
+    async def custom_dispatch(**kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        seen_prompts.append({'prompt': kwargs['prompt'], 'reset_chat': kwargs['reset_chat']})
+        slot = kwargs['slot']
+        slot.last_dispatch_submitted = True
+        slot.last_dispatch_tab_reset = bool(kwargs['reset_chat'])
+        if call_idx == 1:
+            yield part1
+            from bridge_hub import BridgeExecutionError
+            raise BridgeExecutionError('ERR_GEMINI_INCOMPLETE_RESPONSE: Gemini 网页生成中途中断，未完成本次回复。')
+        else:
+            yield overlap_tail + part2
+
+    hub.dispatch_stream_on_slot = custom_dispatch
+    with TestClient(app) as client:
+        res = client.post(
+            '/v1/responses',
+            json={
+                'model': 'gemini-4-carbon',
+                'prompt_cache_key': 'seamless-cont-1',
+                'tools': rtools(),
+                'input': '请详细说明完整维护方案',
+                'stream': True,
+            },
+        )
+        evts = packets(res.text)
+        assert evts[-1]['type'] == 'response.completed'
+        assembled = ''.join(e['delta'] for e in evts if e['type'] == 'response.output_text.delta')
+        assert assembled == part1 + part2
+        assert len(seen_prompts) == 2
+        assert seen_prompts[1]['reset_chat'] is False
+        assert '[Seamless Continuation — Previous Reply Cut Off Mid-Stream]' in seen_prompts[1]['prompt']
+
+
+@pytest.mark.parametrize('stream', [True, False])
+def test_pre_submit_driver_unready_error_auto_retries_cleanly_without_retry_notice(stream, tmp_path):
+    from fastapi.testclient import TestClient
+    from bridge_hub import BridgeExecutionError
+    from config import BridgeSettings
+    from server import create_app
+
+    app = create_app(
+        BridgeSettings(
+            auto_export_extension=False,
+            auto_spawn_tabs=False,
+            max_auto_retries=2,
+            generated_dir=str(tmp_path),
+            response_store_dir=str(tmp_path / 'store'),
+        )
+    )
+    hub = app.state.hub
+    hub.register_http_client('driver-unready-worker', tab_id=11, tab_url='https://vertexaisearch.cloud.google.com/u/0/home')
+    seen_prompts = []
+    turn2_attempt = 0
+
+    async def custom_dispatch(**kwargs):
+        nonlocal turn2_attempt
+        seen_prompts.append({'prompt': kwargs['prompt'], 'reset_chat': kwargs['reset_chat']})
+        slot = kwargs['slot']
+        if len(seen_prompts) == 1:
+            slot.last_dispatch_submitted = True
+            slot.last_dispatch_tab_reset = bool(kwargs['reset_chat'])
+            yield '第一轮正常完成。'
+            return
+        turn2_attempt += 1
+        if turn2_attempt == 1:
+            slot.last_dispatch_submitted = False
+            slot.last_dispatch_tab_reset = False
+            slot.tab_ready = False
+            raise BridgeExecutionError('Gemini 工作页面恢复或发送失败: Gemini 工作页驱动未就绪')
+        slot.tab_ready = True
+        slot.last_dispatch_submitted = True
+        slot.last_dispatch_tab_reset = bool(kwargs['reset_chat'])
+        yield '第二轮在驱动就绪恢复后顺利完成。'
+
+    hub.dispatch_stream_on_slot = custom_dispatch
+    with TestClient(app) as client:
+        common = {'model': 'gemini-4-carbon', 'prompt_cache_key': 'pre-submit-unready-retry'}
+        first = client.post('/v1/responses', json={**common, 'input': '开始第一轮'}).json()
+        assert first['status'] == 'completed'
+        history = [
+            {'role': 'user', 'content': '开始第一轮'},
+            *first['output'],
+            {'role': 'user', 'content': '继续第二轮'},
+        ]
+        res = client.post('/v1/responses', json={**common, 'input': history, 'stream': stream})
+        assert res.status_code == 200
+        if stream:
+            evts = packets(res.text)
+            assert evts[-1]['type'] == 'response.completed'
+            text = ''.join(e['delta'] for e in evts if e['type'] == 'response.output_text.delta')
+        else:
+            body = res.json()
+            assert body['status'] == 'completed'
+            text = body['output'][0]['content'][0]['text']
+        assert text == '第二轮在驱动就绪恢复后顺利完成。'
+        assert len(seen_prompts) == 3
+        assert seen_prompts[1]['reset_chat'] is False
+        assert seen_prompts[2]['reset_chat'] is False
+        assert '[Retry Notice' not in seen_prompts[2]['prompt']
+        assert '继续第二轮' in seen_prompts[2]['prompt']
+
+
+@pytest.mark.parametrize('stream', [True, False])
+def test_verified_thread_repeated_invalid_argument_retires_poisoned_chat_and_rebuilds(stream, tmp_path):
+    from fastapi.testclient import TestClient
+    from bridge_hub import BridgeExecutionError
+    from config import BridgeSettings
+    from server import create_app
+
+    poisoned_url = 'https://vertexaisearch.cloud.google.com/u/1/home/cid/c1/r/session/poisoned-12078'
+    clean_url = 'https://vertexaisearch.cloud.google.com/u/1/home/cid/c1/r/session/rebuilt-99001'
+    app = create_app(
+        BridgeSettings(
+            auto_export_extension=False,
+            auto_spawn_tabs=False,
+            max_auto_retries=2,
+            generated_dir=str(tmp_path),
+            response_store_dir=str(tmp_path / 'store'),
+            session_archive_path=str(tmp_path / 'archive.sqlite3'),
+        )
+    )
+    hub = app.state.hub
+    hub.register_http_client('veritas-worker', tab_id=21, tab_url=poisoned_url)
+    seen = []
+    turn2_attempt = 0
+
+    def _step(kwargs):
+        nonlocal turn2_attempt
+        seen.append({'prompt': kwargs['prompt'], 'reset_chat': kwargs['reset_chat']})
+        slot = kwargs['slot']
+        slot.last_dispatch_submitted = True
+        slot.last_dispatch_tab_reset = bool(kwargs['reset_chat'])
+        if len(seen) == 1:
+            slot.tab_url = poisoned_url
+            return '第一轮训练脚本已写入。'
+        turn2_attempt += 1
+        if turn2_attempt <= 2:
+            raise BridgeExecutionError('ERR_GEMINI_INCOMPLETE_RESPONSE: 网页接口中途报错 (Request contains an invalid argument.)')
+        slot.tab_url = clean_url
+        return '已在重建干净会话后完成全局重命名检查。'
+
+    async def custom_stream(**kwargs):
+        yield _step(kwargs)
+
+    async def custom_complete(**kwargs):
+        return _step(kwargs)
+
+    hub.dispatch_stream_on_slot = custom_stream
+    hub.dispatch_complete_on_slot = custom_complete
+    with TestClient(app) as client:
+        hdrs = {'x-thread-id': '01a26a53-8828-74a3-bd12-5eb16a320860'}
+        r1 = client.post('/v1/responses', headers=hdrs, json={'model': 'gemini-4-carbon', 'input': 'VERITAS_SEED_ANCHOR'}).json()
+        assert r1['status'] == 'completed'
+        assert app.state.context_builder._archive.get_by_vertex_session_id('poisoned-12078') is not None
+
+        r2 = client.post('/v1/responses', headers=hdrs, json={'model': 'gemini-4-carbon', 'input': '继续全面替换 walter 为 veritas', 'stream': stream})
+        assert r2.status_code == 200
+        if stream:
+            evts = packets(r2.text)
+            assert evts[-1]['type'] == 'response.completed'
+            final_txt = ''.join(e['delta'] for e in evts if e['type'] == 'response.output_text.delta')
+        else:
+            body = r2.json()
+            assert body['status'] == 'completed'
+            msg_item = next(x for x in body['output'] if x.get('type') == 'message')
+            txt_part = next(p for p in msg_item['content'] if 'text' in p)
+            final_txt = txt_part['text']
+        assert final_txt == '已在重建干净会话后完成全局重命名检查。'
+        assert len(seen) == 4
+        first_c, retry_a, retry_b, retry_c = seen
+        assert retry_a['reset_chat'] is False
+        assert retry_b['reset_chat'] is False
+        assert '[Retry Notice' in retry_b['prompt']
+        assert retry_c['reset_chat'] is True
+        assert 'VERITAS_SEED_ANCHOR' in retry_c['prompt']
+        assert '第一轮训练脚本已写入。' in retry_c['prompt']
+        assert '继续全面替换 walter 为 veritas' in retry_c['prompt']
+        assert app.state.context_builder._archive.get_by_vertex_session_id('poisoned-12078') is None
+        rebuilt_rec = app.state.context_builder._archive.get_by_explicit_session_id('01a26a53-8828-74a3-bd12-5eb16a320860')
+        assert rebuilt_rec is not None and rebuilt_rec.vertex_session_id == 'rebuilt-99001'

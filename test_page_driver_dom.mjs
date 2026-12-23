@@ -15,6 +15,16 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const driverSource = fs.readFileSync(path.join(__dirname, "page-driver.js"), "utf8");
+{
+  const helper = driverSource.slice(driverSource.indexOf('function hasIdleDraft('),
+    driverSource.indexOf('function safeForIdleReload('));
+  const hasDraft = vm.runInNewContext(helper + 'hasIdleDraft', {readComposerCurrentText: el => el.textContent});
+  const widget = {textContent:'Ask a question'};
+  const blank = {innerText:'',textContent:widget.textContent,querySelector:()=>widget};
+  assert.equal(hasDraft(blank), false);
+  assert.equal(hasDraft({...blank, textContent:widget.textContent+'draft'}), true);
+  assert.equal(hasDraft({...blank, querySelector:()=>null}), true);
+}
 
 // Minimal multi-root Shadow DOM simulation matching Lit / Material Web / Angular CDK behavior
 class MockEvent {
@@ -391,7 +401,11 @@ const menuDefs = [
   { label: "3.1 Pro", desc: "Complex reasoning & analysis" },
   { label: "4 Argon", desc: "Frontier multimodal & agentic tasks" },
   { label: "4 Carbon", desc: "Next-gen enterprise reasoning & coding" },
-  { label: "3.8 Flash", desc: "Fast everyday assistance" }
+  ...["Helium", "Neon", "Hydrogen"].map(name => ({ label: "Gemini " + name, desc: "" })),
+  { label: "3.8 Flash", desc: "Fast everyday assistance" },
+  { label: "Gemini 3.7 Flash", desc: "" },
+  { label: "Gemini 3.5 Flash", desc: "" },
+  { label: "Gemini 2.5 Pro", desc: "" }
 ];
 
 for (const def of menuDefs) {
@@ -532,6 +546,10 @@ assert.equal(diag0.modelSelectorFound, true, "Must detect default 'Auto' model s
 assert.equal(diag0.detectedModelLabel, "Auto");
 assert.equal(diag0.newChatButtonFound, true, "Must detect New Chat button via <md-tooltip>");
 assert.equal(diag0.assistantBlocksCount, 2);
+const readiness = api.diagnoseCurrentPage({ readinessOnly: true });
+assert.ok(readiness.inputFound && !readiness.sessionErrorDetected);
+assert.ok(readiness.userTurnsCount || readiness.assistantBlocksCount);
+assert.equal(readiness.modelSelectorFound, undefined);
 assert.equal(
   diag0.cleanNewChatUrl,
   "https://vertexaisearch.cloud.google.com/u/3/home/cid/00000000-0000-0000-0000-000000000000?hl=en_US"
@@ -579,6 +597,14 @@ const sw38Flash = await api.ensureWebModelSelected("3.8-flash");
 assert.equal(sw38Flash.ok, true);
 assert.equal(sw38Flash.switched, true);
 assert.equal(api.readDetectedWebModel(), "3.8 Flash");
+for (const name of ["Helium", "Neon", "Hydrogen"]) {
+  assert.equal((await api.ensureWebModelSelected(name.toLowerCase())).ok, true);
+  assert.equal(api.readDetectedWebModel(), "Gemini " + name);
+}
+for (const [target, label] of [["3.7-flash", "Gemini 3.7 Flash"], ["3.5-flash", "Gemini 3.5 Flash"], ["2.5-pro", "Gemini 2.5 Pro"]]) {
+  assert.equal((await api.ensureWebModelSelected(target)).ok, true);
+  assert.equal(api.readDetectedWebModel(), label);
+}
 
 // Test 5: Trigger New Chat (`*-newchat`) -> clicks real New Chat button (NOT composer `+`!), clears replies & `/r/session/`, then re-selects `4 Argon`!
 const resetRes = await api.triggerNewChatSession();
@@ -923,11 +949,82 @@ sendBtn._listeners.set("click", [() => { unexpectedSends += 1; }]);
 await assert.rejects(api.submitComposerWithVerification(proseMirror, "cancelled", {cancelled: true, networkText: ""}), /取消/);
 assert.equal(unexpectedSends, 0);
 
-// The request can be sent before any reply or DOM acknowledgement arrives.
+// Hidden editors may acknowledge a large paste after retaining only its ends.
+const incompletePaste = new MockElement('div');
+const paragraph = '  preserve indentation\tand unicode 文\n\n';
+const wholePrompt = paragraph.repeat(200) + 'final instruction\n';
+sandbox.ClipboardEvent = MockEvent;
+sandbox.DataTransfer.prototype.setData = function () {};
+let pasted = false;
+incompletePaste.addEventListener('paste', () => {
+  pasted = true;
+  incompletePaste.replaceChildren(new MockElement('p', {text: wholePrompt.replace(paragraph.repeat(2), paragraph)}));
+});
+// A rich-text editor reparses literal line feeds inside paragraph text as spaces.
+// Paragraph boundaries remain intact, including blank and trailing lines.
+incompletePaste.addEventListener('input', () => {
+  for (const p of incompletePaste.children) {
+    if (!p.children.length) p.textContent = p.textContent.replace(/\r\n?|\n/g, ' ');
+  }
+});
+await api.fillInputWithPrompt(incompletePaste, wholePrompt);
+assert.ok(pasted);
+assert.equal(incompletePaste.children.map(node => node.textContent).join('\n'), wholePrompt);
+delete sandbox.ClipboardEvent;
+delete sandbox.DataTransfer.prototype.setData;
+
+// ProseMirror NBSP / trailingBreak / whitespace normalization must never block or abort submission.
+{
+  let normalizedSends = 0;
+  const normJob = { cancelled: false, networkText: "", networkDone: false };
+  sendBtn._listeners.set("click", [() => { normalizedSends += 1; normJob.submissionStarted = true; }]);
+  const rawPromptWithSpaces = "  def foo():\n    return 42\n\n";
+  await api.fillInputWithPrompt(proseMirror, rawPromptWithSpaces);
+  // Simulate ProseMirror normalizing spaces into NBSP (\u00a0) and appending ProseMirror-trailingBreak
+  const pNorm = new MockElement("p", { text: "\u00a0\u00a0def foo():" });
+  const pNorm2 = new MockElement("p", { text: "\u00a0\u00a0\u00a0\u00a0return 42" });
+  const trailingBr = new MockElement("br", { className: "ProseMirror-trailingBreak" });
+  pNorm2.appendChild(trailingBr);
+  proseMirror.replaceChildren(pNorm, pNorm2);
+  await api.submitComposerWithVerification(proseMirror, rawPromptWithSpaces, normJob, api.collectAssistantReplyTexts().length);
+  assert.equal(normalizedSends, 1, "ProseMirror whitespace/NBSP normalization must submit cleanly without false rejection");
+}
+
+// Recover a stale editor before sending, or stop if the editor still loses text.
+{
+  const job = { cancelled: false, networkText: "", networkDone: false };
+  let sentDraft;
+  sendBtn._listeners.set("click", [() => { sentDraft = proseMirror.textContent; job.submissionStarted = true; }]);
+  proseMirror.replaceChildren(new MockElement("p", { text: "previous draft" }));
+  await api.submitComposerWithVerification(proseMirror, "expected draft", job, api.collectAssistantReplyTexts().length);
+  assert.equal(sentDraft, "expected draft");
+
+  const loseDraft = () => proseMirror.replaceChildren(new MockElement("p", { text: "incomplete" }));
+  proseMirror.addEventListener("input", loseDraft);
+  sentDraft = undefined;
+  await assert.rejects(api.submitComposerWithVerification(proseMirror, "expected again"), /未能写入完整请求/);
+  assert.equal(sentDraft, undefined);
+  proseMirror.removeEventListener("input", loseDraft);
+}
+
+// The browser may change the draft before acknowledging the first click.
 let submittedOnce = 0;
 const slowJob = {cancelled:false, networkText:"", networkDone:false};
-sendBtn._listeners.set("click", [() => { submittedOnce += 1; slowJob.submissionStarted = true; }]);
-await api.submitComposerWithVerification(proseMirror, "slow network headers", slowJob, api.collectAssistantReplyTexts().length);
+sendBtn._listeners.set("click", [() => {
+  submittedOnce += 1;
+  proseMirror.replaceChildren(new MockElement("p", { text: "slow network" }));
+}]);
+const postBeforeSlowJob = sandbox.window.postMessage;
+sandbox.window.postMessage = (msg) => {
+  if (msg?.payload?.type === "sw_sleep" && msg.payload.ms === 95) slowJob.submissionStarted = true;
+  postBeforeSlowJob(msg);
+};
+try {
+  await api.fillInputWithPrompt(proseMirror, 'slow network headers');
+  await api.submitComposerWithVerification(proseMirror, "slow network headers", slowJob, api.collectAssistantReplyTexts().length);
+} finally {
+  sandbox.window.postMessage = postBeforeSlowJob;
+}
 assert.equal(submittedOnce, 1, "an in-flight network request must prevent fallback resubmissions");
 
 // An interrupted network stream must not become a successful DOM fallback.
@@ -1034,6 +1131,35 @@ for (const [action, payload] of [
 await new Promise(r => realSetTimeout(r, 30));
 assert.ok(emittedEvents.some(e => e.type === "request_error" && e.request_id === "req-missing-chunk" && /分段/.test(e.error)));
 
+// RPC cancel_request with callId settles activeJob and allows immediate retry without busy error.
+{
+  const savedClick = (sendBtn._listeners.get("click") || []).slice();
+  let runIdx = 0;
+  sendBtn._listeners.set("click", [() => {
+    runIdx += 1;
+    const curRun = runIdx;
+    chatShadow.appendChild(stopBtn);
+    if (curRun === 2) {
+      realSetTimeout(() => {
+        void finishNetworkReply("RETRY_AFTER_CANCEL_OK");
+        if (stopBtn.parentNode) stopBtn.remove();
+      }, 60);
+    }
+  }]);
+  const hungJob = api.executePromptJob({request_id: "req-hung-1", prompt: "first slow turn", reset_chat: false});
+  await new Promise(r => realSetTimeout(r, 60));
+  assert.equal(sandbox.__GEB_MAIN_STATE__.getActiveJob()?.requestId, "req-hung-1");
+  const cancelRes = await api.cancelActiveJobAndSettle("req-hung-1", 1500);
+  assert.equal(cancelRes.ok, true);
+  assert.equal(cancelRes.cancelled, true);
+  assert.equal(sandbox.__GEB_MAIN_STATE__.getActiveJob(), null);
+  await hungJob;
+  await api.executePromptJob({request_id: "req-retry-2", prompt: "immediate retry turn", reset_chat: false});
+  assert.ok(!emittedEvents.some(e => e.type === "request_error" && e.request_id === "req-retry-2"));
+  assert.ok(emittedEvents.some(e => e.type === "request_complete" && e.request_id === "req-retry-2" && e.reply === "RETRY_AFTER_CANCEL_OK"));
+  sendBtn._listeners.set("click", savedClick);
+}
+
 console.log("ALL_SHADOW_DOM_DRIVER_TESTS_PASSED");
 
 {
@@ -1083,6 +1209,176 @@ console.log("ALL_SHADOW_DOM_DRIVER_TESTS_PASSED");
  assert.ok(!events.some(e=>e.type==='stream_chunk' || e.type==='request_complete'));
  sendBtn._listeners.set('click',saved);
  console.log('PASS: a missing original response never becomes DOM success');
+}
+
+// Incremental delta guard: require_existing_history=true on an empty page must abort BEFORE submitting!
+{
+  const savedChildren = chatShadow.children.slice();
+  chatShadow.children = chatShadow.children.filter((el) => el.tagName !== 'UCS-MARKDOWN');
+  let clicked = false;
+  const savedClick = (sendBtn._listeners.get('click') || []).slice();
+  sendBtn._listeners.set('click', [() => { clicked = true; }]);
+  const id = 'req-empty-delta-guard';
+  await api.executePromptJob({
+    request_id: id,
+    prompt: 'incremental follow-up only',
+    reset_chat: false,
+    require_existing_history: true
+  });
+  const errEv = emittedEvents.find((e) => e.request_id === id && e.type === 'request_error');
+  assert.ok(errEv, 'empty delta session must emit request_error');
+  assert.equal(errEv.submitted, false, 'must abort before submitting to Gemini');
+  assert.equal(clicked, false, 'send button must never be clicked');
+  assert.match(errEv.error, /ERR_EMPTY_SESSION_FOR_DELTA/);
+  chatShadow.children = savedChildren;
+  sendBtn._listeners.set('click', savedClick);
+  console.log('PASS: require_existing_history aborts before bare delta submission on empty page');
+}
+
+// Hidden-tab zero-rect ProseMirror composer fallback must still locate composer input cleanly
+{
+  const origHidden = doc.hidden;
+  const origVis = doc.visibilityState;
+  const origRect = proseMirror._rect;
+  doc.hidden = true;
+  doc.visibilityState = 'hidden';
+  proseMirror._rect = { top: 0, left: 0, width: 0, height: 0 };
+  const foundHiddenInput = api.findComposerInput();
+  assert.equal(foundHiddenInput, proseMirror, 'hidden tab with unlaid-out 0x0 ProseMirror must still resolve composer');
+  const diag = api.diagnoseCurrentPage();
+  assert.equal(diag.inputFound, true);
+  assert.equal(typeof diag.userTurnsCount, 'number');
+  assert.equal(typeof diag.sessionErrorDetected, 'boolean');
+  doc.hidden = origHidden;
+  doc.visibilityState = origVis;
+  proseMirror._rect = origRect;
+  console.log('PASS: hidden tab zero-rect ProseMirror fallback & diagnose metrics work');
+}
+
+// Partial trailing suggestion fence + image token before summaryText snapshot must NOT duplicate reply
+{
+  const ticks = '\x60\x60\x60';
+  const sqTag = 'suggested' + '_questions';
+  const deltas = [];
+  const fakeJob = {
+    cancelled: false,
+    completed: false,
+    networkText: '',
+    citations: [],
+    onNetworkDelta: (d) => deltas.push(d)
+  };
+  const toolBlock =
+    '我先读取配置。\n[[section:读取配置]]\n' +
+    ticks +
+    'codex_tool_call\n{"name":"exec_command","arguments":{"cmd":"ls"}}\n' +
+    ticks;
+  sandbox.__GEB_MAIN_STATE__.parsePacket(
+    { groundedContent: { content: { text: toolBlock + '<end_of_image>' + ticks + 'sug' } } },
+    fakeJob
+  );
+  sandbox.__GEB_MAIN_STATE__.parsePacket(
+    {
+      summaryText:
+        toolBlock +
+        '<end_of_image>\n' +
+        ticks +
+        sqTag +
+        '\n{"questions":["Q1?"],"type":"followup"}\n' +
+        ticks
+    },
+    fakeJob
+  );
+  const callCount = fakeJob.networkText.split('codex_tool_call').length - 1;
+  assert.equal(callCount, 1, 'summaryText snapshot must never duplicate tool call block');
+  console.log('PASS: partial suggestion fence + image token snapshot deduplication holds cleanly');
+}
+
+// Mid-generation Gemini abort ("Gemini couldn't finish this response", RPC error after partial text,
+// or trailing unclosed [[section:... marker) must emit request_error and still allow clean same-chat retry!
+{
+  assert.equal(api.hasTruncatedReplyTail('我更新网关槽位同步与重复插件会话迁移顺序。\n[[section:写入网关会话'), true);
+  assert.equal(api.hasTruncatedReplyTail('[[section:写入网关会话]]\n已完成修改。'), false);
+  assert.equal(api.hasTruncatedReplyTail('```txt\n[[section:未闭合但位于代码块内\n```'), false);
+
+  // 1) RPC error packet arriving AFTER partial networkText must set job.networkError instead of networkDone!
+  const rpcAbortJob = {
+    cancelled: false,
+    completed: false,
+    networkText: '',
+    citations: [],
+    onNetworkDelta: () => {},
+    onNetworkDone: () => { throw new Error('must not mark networkDone when packet has error'); }
+  };
+  const errStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(
+        new TextEncoder().encode(
+          JSON.stringify([
+            { groundedContent: { content: { text: '我更新网关槽位同步与重复插件会话迁移顺序。\n[[section:写入网关会话' } } },
+            { error: { code: 13, message: 'Internal error encountered.' } }
+          ])
+        )
+      );
+      controller.close();
+    }
+  });
+  await sandbox.__GEB_MAIN_STATE__.consumeStream(errStream, rpcAbortJob);
+  assert.equal(Boolean(rpcAbortJob.networkDone), false);
+  assert.match(String(rpcAbortJob.networkError || ''), /ERR_GEMINI_INCOMPLETE_RESPONSE/);
+
+  // 2) DOM inline abort card ("Gemini couldn't finish this response") rejects incomplete reply,
+  //    and a subsequent retry in the SAME chat (with the old banner still on screen) succeeds!
+  const savedClick = (sendBtn._listeners.get('click') || []).slice();
+  let bannerNode = null;
+  let attemptNum = 0;
+  sendBtn._listeners.set('click', [() => {
+    attemptNum += 1;
+    if (attemptNum === 1) {
+      const partialBubble = new MockElement('ucs-markdown', {
+        text: '我更新网关槽位同步与重复插件会话迁移顺序。'
+      });
+      bannerNode = new MockElement('div', {
+        className: 'error-card',
+        text: "Gemini couldn't finish this response Something went wrong partway through, so the answer above is incomplete."
+      });
+      chatShadow.appendChild(partialBubble);
+      chatShadow.appendChild(bannerNode);
+      void finishNetworkReply('我更新网关槽位同步与重复插件会话迁移顺序。');
+    } else {
+      const retryBubble = new MockElement('ucs-markdown', {
+        text: '重试后已完整输出最终结果。'
+      });
+      chatShadow.appendChild(retryBubble);
+      void finishNetworkReply('重试后已完整输出最终结果。');
+    }
+  }]);
+
+  await api.executePromptJob({
+    request_id: 'req-incomplete-banner-1',
+    prompt: '执行修改',
+    reset_chat: false
+  });
+  const abortEvents = emittedEvents.filter((e) => e.request_id === 'req-incomplete-banner-1');
+  assert.ok(!abortEvents.some((e) => e.type === 'request_complete'), 'incomplete banner must never emit request_complete');
+  const abortErr = abortEvents.find((e) => e.type === 'request_error');
+  assert.ok(abortErr, 'incomplete banner must emit request_error');
+  assert.equal(abortErr.submitted, true);
+  assert.match(abortErr.error, /ERR_GEMINI_INCOMPLETE_RESPONSE/);
+
+  // Retry in the exact same chat while bannerNode from attempt 1 remains in DOM!
+  await api.executePromptJob({
+    request_id: 'req-incomplete-banner-retry-2',
+    prompt: '[Retry Notice] 请重新完整回复',
+    reset_chat: false
+  });
+  const retryEvents = emittedEvents.filter((e) => e.request_id === 'req-incomplete-banner-retry-2');
+  const retryDone = retryEvents.find((e) => e.type === 'request_complete');
+  assert.ok(retryDone, 'same-chat retry must ignore pre-existing banner from prior aborted turn');
+  assert.equal(retryDone.reply, '重试后已完整输出最终结果。');
+
+  if (bannerNode && bannerNode.parentNode) bannerNode.remove();
+  sendBtn._listeners.set('click', savedClick);
+  console.log('PASS: Gemini mid-response abort banner & RPC error rejected and same-chat retry succeeds');
 }
 
 process.exit(0);

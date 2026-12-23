@@ -18,11 +18,18 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
+import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_BRIDGE_PATTERNS = ("gemini-*",)
+DEFAULT_BRIDGE_CONNECT_RETRY_DELAYS = (0.25, 0.5, 1.0, 1.5, 2.0)
+BRIDGE_LAUNCHD_LABEL = "local.gemini-enterprise-bridge"
+_LAST_AUTOSTART_TS = 0.0
+_AUTOSTART_LOCK = threading.Lock()
 HOP = frozenset((
     "connection",
     "keep-alive",
@@ -47,6 +54,46 @@ STRIPPED_UPSTREAM_AUTH_HEADERS = frozenset((
 ))
 HOSTED_WEB_SEARCH_TOOLS = frozenset(("web_search", "web_search_preview"))
 MAX_BODY_BYTES = 110 * 1024 * 1024
+
+
+def _maybe_autostart_bridge(url) -> bool:
+    global _LAST_AUTOSTART_TS
+    if sys.platform != "darwin" or url.hostname not in ("127.0.0.1", "localhost", "::1") or url.port != 8000:
+        return False
+    now = time.monotonic()
+    with _AUTOSTART_LOCK:
+        if _LAST_AUTOSTART_TS and (now - _LAST_AUTOSTART_TS) < 15.0:
+            return False
+        _LAST_AUTOSTART_TS = now
+    try:
+        domain = f"gui/{os.getuid()}"
+        res = subprocess.run(
+            ["launchctl", "kickstart", f"{domain}/{BRIDGE_LAUNCHD_LABEL}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode != 0:
+            plist = Path.home() / "Library" / "LaunchAgents" / f"{BRIDGE_LAUNCHD_LABEL}.plist"
+            if plist.is_file():
+                subprocess.run(
+                    ["launchctl", "bootstrap", domain, str(plist)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                subprocess.run(
+                    ["launchctl", "kickstart", f"{domain}/{BRIDGE_LAUNCHD_LABEL}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+        return True
+    except Exception:
+        return False
 
 
 def load_settings(settings_path: Path | None = None) -> dict:
@@ -275,8 +322,28 @@ class Handler(BaseHTTPRequestHandler):
             headers["Connection"] = "close"
 
             cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-            conn = cls(url.hostname, url.port, timeout=int(route.get("timeout", 300)))
-            conn.request(self.command, path, body=body or None, headers=headers)
+            is_local_secondary = (
+                route.get("name") != "default"
+                and url.hostname in ("127.0.0.1", "localhost", "::1")
+            )
+            raw_delays = route.get("connect_retry_delays")
+            if raw_delays is None:
+                raw_delays = SETTINGS.get("bridge_connect_retry_delays", DEFAULT_BRIDGE_CONNECT_RETRY_DELAYS)
+            retry_delays = tuple(float(d) for d in raw_delays) if is_local_secondary else ()
+            req_timeout = int(route.get("timeout", 300))
+            for attempt in range(len(retry_delays) + 1):
+                conn = cls(url.hostname, url.port, timeout=req_timeout)
+                try:
+                    conn.request(self.command, path, body=body or None, headers=headers)
+                    break
+                except ConnectionRefusedError:
+                    conn.close()
+                    conn = None
+                    if attempt >= len(retry_delays):
+                        raise
+                    if attempt == 0:
+                        _maybe_autostart_bridge(url)
+                    time.sleep(retry_delays[attempt])
             response = conn.getresponse()
             self.send_response(response.status)
             for k, v in response.getheaders():

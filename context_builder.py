@@ -732,6 +732,8 @@ class ConversationContextBuilder:
         self._pending_compactions: Dict[str, PendingCompactionCleanup] = {}
         self._slot_last_untracked_sig: Dict[str, str] = {}
         self._untracked_protocol_recovery: Dict[str, Tuple[float, SessionRecoveryNotice]] = {}
+        self._retired_verified_turns: Dict[str, List[Tuple[str, str]]] = {}
+        self._poisoned_reset_slots: set[str] = set()
 
     def close(self) -> None:
         self._archive.close()
@@ -750,6 +752,7 @@ class ConversationContextBuilder:
         self._session_compactions.pop(f"slot:{session_key}", None)
         if not keep_force_reset:
             self._session_force_reset.discard(session_key)
+            self._poisoned_reset_slots.discard(session_key)
         self._hydration_misses.pop(session_key, None)
         self._ephemeral_probe_slots.discard(session_key)
         self._pending_compactions.pop(session_key, None)
@@ -761,6 +764,36 @@ class ConversationContextBuilder:
         self.clear_session(session_key)
         self._session_force_reset.add(session_key)
 
+    def get_session_url(self, session_key: str) -> str:
+        return self._session_urls.get(session_key, "")
+
+    def has_thread_binding(self, session_key: str, session_id: Optional[str], tenant_id: str) -> bool:
+        return bool(session_id and self._session_explicit_ids.get(session_key) == session_id
+                    and self.get_slot_tenant_id(session_key) == tenant_id)
+
+    def mark_slot_evicted_vsid(self, session_key: str, vertex_session_id: Optional[str]) -> None:
+        vsid = (vertex_session_id or "").strip()
+        if vsid:
+            self._evicted_slot_vsids[session_key] = vsid
+
+    def is_poisoned_reset_slot(self, session_key: str) -> bool:
+        return session_key in self._poisoned_reset_slots
+
+    @staticmethod
+    def is_upstream_rpc_session_rejection(reason: Optional[str]) -> bool:
+        text = (reason or "").strip()
+        if not text:
+            return False
+        if re.search(r"quota\s+exceeded|resource_exhausted|daily_quota_exceeded|配额", text, re.IGNORECASE):
+            return False
+        return bool(
+            re.search(
+                r"网页接口中途报错|request\s+contains\s+an\s+invalid\s+argument|invalid_argument|failed_precondition",
+                text,
+                re.IGNORECASE,
+            )
+        )
+
     def record_failed_turn(
         self,
         session_key: str,
@@ -769,33 +802,53 @@ class ConversationContextBuilder:
         reason: str = "",
         submitted: bool = True,
         tab_reset: bool = False,
+        verified_session_id: Optional[str] = None,
+        fallback_session_url: str = "",
     ) -> bool:
-        """Keep an established web session alive on the first failure; reset only on repeat or blank failure."""
+        """Retain accepted turns for retries on the same verified Codex thread."""
+        tracked = self._session_turns.get(session_key)
+        if submitted and not tracked and kind in {"protocol_error", "upstream_task_failure"}:
+            untracked_sig = self._slot_last_untracked_sig.get(session_key)
+            if untracked_sig:
+                now = time.time()
+                stale_sigs = [
+                    sig
+                    for sig, (ts, _) in self._untracked_protocol_recovery.items()
+                    if now - ts > 180.0
+                ]
+                for sig in stale_sigs:
+                    self._untracked_protocol_recovery.pop(sig, None)
+                self._untracked_protocol_recovery[untracked_sig] = (
+                    now,
+                    SessionRecoveryNotice(
+                        kind=kind,
+                        reason=(reason or "").strip(),
+                    ),
+                )
         if tab_reset:
             self.invalidate_session(session_key)
             return False
-        tracked = self._session_turns.get(session_key)
         if not submitted:
             return bool(tracked)
-        if not tracked or session_key in self._session_recovery:
-            if not tracked and kind == "protocol_error":
-                untracked_sig = self._slot_last_untracked_sig.get(session_key)
-                if untracked_sig:
-                    now = time.time()
-                    stale_sigs = [
-                        sig
-                        for sig, (ts, _) in self._untracked_protocol_recovery.items()
-                        if now - ts > 180.0
-                    ]
-                    for sig in stale_sigs:
-                        self._untracked_protocol_recovery.pop(sig, None)
-                    self._untracked_protocol_recovery[untracked_sig] = (
-                        now,
-                        SessionRecoveryNotice(
-                            kind="protocol_error",
-                            reason=(reason or "").strip(),
-                        ),
-                    )
+        same_thread = bool(verified_session_id and self._session_explicit_ids.get(session_key) == verified_session_id)
+        prev_recovery = self._session_recovery.get(session_key)
+        repeated_rpc_rejection = bool(
+            prev_recovery is not None
+            and self.is_upstream_rpc_session_rejection(reason)
+        )
+        if not tracked or (prev_recovery is not None and (not same_thread or repeated_rpc_rejection)):
+            if repeated_rpc_rejection:
+                if same_thread and verified_session_id and tracked:
+                    self._retired_verified_turns[verified_session_id] = list(tracked)
+                poisoned_vsid = extract_vertex_session_id(
+                    self._session_urls.get(session_key) or fallback_session_url or ""
+                )
+                self.invalidate_session(session_key)
+                self._poisoned_reset_slots.add(session_key)
+                if poisoned_vsid:
+                    self.mark_slot_evicted_vsid(session_key, poisoned_vsid)
+                    self.delete_archived_by_vertex_session_id(poisoned_vsid)
+                return False
             self.invalidate_session(session_key)
             return False
         self._session_recovery[session_key] = SessionRecoveryNotice(
@@ -819,7 +872,7 @@ class ConversationContextBuilder:
                 lines.extend(
                     [
                         '- For client tool calls, use a standalone three-backtick `codex_tool_call` code block on its own line containing valid RFC 8259 JSON `{"name": "...", "arguments": {...}}` (never backslash-escape Markdown characters inside JSON strings), close with three backticks on its own line, and stop immediately without `suggested_questions`.',
-                        "- Batch independent read-only lookups or disjoint file patches as separate `codex_tool_call` blocks ONLY when every call is a pure static read or disjoint file patch; if you run `python`/`node` scripts, `curl`, shell loops/`$(...)`, builds/tests, or file edits+checks, emit ONLY ONE `codex_tool_call` block in the entire turn (never mix them with `read_*`/`codegraph_*`/`sed`/`rg`/`ls`).",
+                        "- Only when parallel calls are allowed: batch independent static reads OR disjoint file patches. Otherwise emit one block. Scripts, curl, loops, substitutions and builds/tests require a solo call. Verify edits in a later step.",
                         "- Never output internal thinking ('Thinking Process:' / '思考过程：') or host-native tool calls.",
                     ]
                 )
@@ -861,6 +914,9 @@ class ConversationContextBuilder:
         if old_key in self._session_force_reset:
             self._session_force_reset.discard(old_key)
             self._session_force_reset.add(new_key)
+        if old_key in self._poisoned_reset_slots:
+            self._poisoned_reset_slots.discard(old_key)
+            self._poisoned_reset_slots.add(new_key)
         if old_key in self._ephemeral_probe_slots:
             self._ephemeral_probe_slots.discard(old_key)
             self._ephemeral_probe_slots.add(new_key)
@@ -1255,12 +1311,13 @@ class ConversationContextBuilder:
         explicit_session_id: Optional[str] = None,
         exclude_vertex_session_ids: Sequence[str] = (),
         tenant_id: str = "host",
+        strict_session_affinity: bool = False,
     ) -> Optional[ArchivedSessionRecord]:
         """Locate an archived Gemini session in L2 that matches the incoming multi-turn continuation."""
         if model_requests_new_chat(model):
             return None
         user_system_text, dialogue = self._normalize_messages(messages)
-        if len(dialogue) <= 1:
+        if not dialogue or (len(dialogue) == 1 and not strict_session_affinity):
             return None
         if dialogue[-1][0] == "user" and dialogue[-1][1].startswith("[NEW_CHAT]"):
             return None
@@ -1268,6 +1325,7 @@ class ConversationContextBuilder:
         excluded = {v for v in exclude_vertex_session_ids if v}
         eff_tenant = (tenant_id or "host").strip() or "host"
         req_sid = explicit_session_id.strip() if isinstance(explicit_session_id, str) and explicit_session_id.strip() else None
+        incoming_cmp_cnt, incoming_cmp_fp = _extract_compaction_summary_info(dialogue)
 
         def _matches(rec: ArchivedSessionRecord) -> bool:
             if (rec.tenant_id or "host") != eff_tenant:
@@ -1276,6 +1334,12 @@ class ConversationContextBuilder:
                 return False
             if rec.vertex_session_id in excluded:
                 return False
+            if incoming_cmp_cnt > 0:
+                _, rec_cmp_fp = _extract_compaction_summary_info(rec.turns)
+                if rec_cmp_fp != incoming_cmp_fp:
+                    return False
+            if strict_session_affinity:
+                return bool(req_sid and rec.explicit_session_id == req_sid)
             if len(rec.turns) >= len(dialogue):
                 return False
             sys_ok, _ = self._system_prompts_compatible(
@@ -1283,12 +1347,14 @@ class ConversationContextBuilder:
             )
             if not sys_ok:
                 return False
-            return self._history_matches(rec.turns, dialogue[: len(rec.turns)])
+            return self._matches_dialogue(rec.turns, dialogue, rec.system_fp, user_system_text)
 
         if req_sid:
             direct = self._archive.get_by_explicit_session_id(req_sid, tenant_id=eff_tenant)
             if direct is not None and _matches(direct):
                 return direct
+        if strict_session_affinity:
+            return None
 
         candidates: List[Tuple[int, float, ArchivedSessionRecord]] = []
         for rec in self._archive.list_recent(limit=200):
@@ -1752,7 +1818,7 @@ class ConversationContextBuilder:
             )
             if not sys_ok:
                 continue
-            if self._history_matches(tracked, dialogue[: len(tracked)]):
+            if self._matches_dialogue(tracked, dialogue, prev_sys_fp, user_system_text):
                 matched.append((len(tracked), slot_key))
 
         matched.sort(key=lambda item: item[0], reverse=True)
@@ -1789,6 +1855,7 @@ class ConversationContextBuilder:
         self._slot_turn_seq[session_key] = self._slot_turn_seq.get(session_key, 0) + 1
         self._session_recovery.pop(session_key, None)
         self._session_force_reset.discard(session_key)
+        self._poisoned_reset_slots.discard(session_key)
         untracked_sig = self._slot_last_untracked_sig.pop(session_key, None)
         if untracked_sig:
             self._untracked_protocol_recovery.pop(untracked_sig, None)
@@ -1801,6 +1868,7 @@ class ConversationContextBuilder:
         if session_url and extract_vertex_session_id(session_url):
             self._session_urls[session_key] = session_url.strip()
         if explicit_session_id and explicit_session_id.strip():
+            self._retired_verified_turns.pop(explicit_session_id.strip(), None)
             self._session_explicit_ids[session_key] = explicit_session_id.strip()
         elif last_strategy != "smart_incremental_delta":
             self._session_explicit_ids.pop(session_key, None)
@@ -1882,6 +1950,7 @@ class ConversationContextBuilder:
         tool_choice: Optional[Any] = None,
         parallel_tool_calls: Optional[bool] = True,
         response_format: Optional[Dict[str, Any]] = None,
+        verified_session_id: Optional[str] = None,
     ) -> PreparedPrompt:
         mode = (mode_override or self.default_mode or "smart").lower()
         had_pending_compaction = session_key in self._pending_compactions
@@ -1946,9 +2015,28 @@ class ConversationContextBuilder:
             stripped_user = dialogue[-1][1][len("[NEW_CHAT]") :].lstrip()
             dialogue[-1] = ("user", stripped_user)
 
+        incoming_cmp_cnt, incoming_cmp_fp = _extract_compaction_summary_info(dialogue)
+        tracked_before_reset = self._session_turns.get(session_key)
+        compaction_handoff_new_chat = False
+        superseded_vsid = ""
+        if incoming_cmp_cnt > 0 and not is_compaction_dialogue(dialogue):
+            _, tracked_cmp_fp = (
+                _extract_compaction_summary_info(tracked_before_reset)
+                if tracked_before_reset
+                else (0, "")
+            )
+            if not tracked_before_reset or tracked_cmp_fp != incoming_cmp_fp:
+                compaction_handoff_new_chat = True
+                explicit_new_chat = True
+                superseded_vsid = extract_vertex_session_id(self._session_urls.get(session_key, ""))
+
         if explicit_new_chat:
+            if (user_requested_new_chat or compaction_handoff_new_chat) and verified_session_id:
+                self._retired_verified_turns.pop(verified_session_id, None)
             self.clear_session(session_key, keep_force_reset=True)
             self._session_force_reset.add(session_key)
+            if superseded_vsid:
+                self.mark_slot_evicted_vsid(session_key, superseded_vsid)
             pending_recovery = None
 
         tracked = self._session_turns.get(session_key)
@@ -1978,10 +2066,10 @@ class ConversationContextBuilder:
             parallel_tool_calls=parallel_tool_calls,
         )
 
-        if has_coding_tools(norm_tools):
-            read_hint = reading_reminder(reading_diagnostics(messages))
-            if read_hint:
-                delta_reminder = "\n\n".join(filter(None, [delta_reminder, read_hint]))
+        coding = has_coding_tools(norm_tools)
+        read_hint = reading_reminder(reading_diagnostics(messages)) if coding else ""
+        if read_hint:
+            delta_reminder = "\n\n".join(filter(None, [delta_reminder, read_hint]))
 
         # Track target_model transition on this session_key (UI switches model in-place cleanly)
         if target_model is not None:
@@ -1992,7 +2080,9 @@ class ConversationContextBuilder:
                 not explicit_new_chat
                 and tracked
                 and len(tracked) < len(dialogue)
-                and self._history_matches(tracked, dialogue[: len(tracked)])
+                and self._matches_dialogue(
+                    tracked, dialogue, self._session_system_fp.get(session_key), user_system_text
+                )
             )
             tail_prompt = self._format_delta_entries(
                 self._trailing_non_assistant_slice(dialogue) or [dialogue[-1]],
@@ -2052,6 +2142,19 @@ class ConversationContextBuilder:
                 system_fingerprint=user_system_text,
             )
 
+        # A verified, already-mounted Codex thread may send just the latest turn.
+        same_thread = bool(tracked and verified_session_id and not explicit_new_chat
+                           and self._session_explicit_ids.get(session_key) == verified_session_id)
+        if same_thread and not any(role == "assistant" for role, _ in dialogue):
+            dialogue = [*tracked, *dialogue]
+        elif (
+            verified_session_id
+            and not user_requested_new_chat
+            and verified_session_id in self._retired_verified_turns
+            and not any(role == "assistant" for role, _ in dialogue)
+        ):
+            dialogue = [*self._retired_verified_turns[verified_session_id], *dialogue]
+
         # Smart mode:
         # 1) Single-turn user prompt -> brand-new local conversation!
         #    When `auto_reset_new_chat` is True (default), ALWAYS reset_chat=True (even on the first
@@ -2092,17 +2195,27 @@ class ConversationContextBuilder:
         system_matches, sys_delta_block = self._system_prompts_compatible(
             prev_sys_fp, user_system_text, has_tracked_dialogue=bool(tracked and len(tracked) >= 2)
         )
-        if (
-            not explicit_new_chat
-            and tracked
-            and system_matches
+        prefix_matches = bool(
+            tracked
             and len(tracked) < len(dialogue)
-            and self._history_matches(tracked, dialogue[: len(tracked)])
-        ):
-            delta_entries = dialogue[len(tracked) :]
+            and self._matches_dialogue(tracked, dialogue, prev_sys_fp, user_system_text)
+        )
+        if not explicit_new_chat and ((prefix_matches and system_matches) or same_thread):
+            # Codex sometimes reserializes earlier messages, preserving the last delivered reply.
+            previous_length = len(tracked)
+            if prefix_matches or (
+                previous_length < len(dialogue) and tracked[-1][1]
+                and self._history_matches(tracked[-1:], dialogue[previous_length - 1:previous_length])
+            ):
+                delta_entries = dialogue[previous_length:]
+            else:
+                # The client may have compacted or continued elsewhere. Keep its supplied history.
+                delta_entries = dialogue
             prev_fp = self._session_tools_fp.get(session_key, "")
             extra_blocks: List[str] = []
-            if sys_delta_block:
+            if not system_matches and effective_system_text:
+                extra_blocks.append(f"[Updated System Instructions]\n{effective_system_text}")
+            elif sys_delta_block:
                 extra_blocks.append(sys_delta_block)
             if tools_fp and tools_fp != prev_fp and tool_sys_text:
                 extra_blocks.append(tool_sys_text)
@@ -2115,9 +2228,14 @@ class ConversationContextBuilder:
                 tool_choice=tool_choice,
                 has_tool_results=delta_has_tools,
                 parallel_tool_calls=parallel_tool_calls,
+                repeat_coding_step=bool(
+                    coding and prefix_matches and prev_sys_fp == user_system_text
+                    and tools_fp and tools_fp == prev_fp and not recovery_notice
+                    and not read_hint and not fmt_sys_text and not untracked_retry_notice
+                    and all(role == "tool" for role, _ in delta_entries)
+                ),
             )
-            if has_coding_tools(norm_tools):
-                read_hint = reading_reminder(reading_diagnostics(messages))
+            if read_hint:
                 inc_reminder = "\n\n".join(filter(None, [inc_reminder, read_hint]))
             if inc_reminder:
                 extra_blocks.append(inc_reminder)
@@ -2197,6 +2315,68 @@ class ConversationContextBuilder:
 
         blocks.extend(extras)
         return "\n\n".join(b for b in blocks if b)
+
+    @classmethod
+    def _matches_dialogue(
+        cls,
+        tracked: Sequence[Tuple[str, str]],
+        dialogue: Sequence[Tuple[str, str]],
+        previous_system: Optional[str],
+        system: str,
+    ) -> bool:
+        size = len(tracked)
+        if cls._history_matches(tracked, dialogue[:size]):
+            return True
+
+        # TRAE reissues the last batch's IDs before returning tool results.
+        # Keep the original history intact and verify the entire exchange.
+        if (
+            size < 2 or size >= len(dialogue) or previous_system != system
+            or "TraeCode" not in system or "TraeWork" not in system
+            or "<user_input>" not in dialogue[0][1]
+            or tracked[-1][0] != "assistant" or dialogue[size - 1][0] != "assistant"
+            or any(a != b for a, b in zip(tracked[:-1], dialogue))
+        ):
+            return False
+        marker = "```codex_tool_call\n"
+        before = tracked[-1][1].split(marker)
+        after = dialogue[size - 1][1].split(marker)
+        if len(before) < 2 or len(before) != len(after) or before[0] != after[0]:
+            return False
+        end = size + len(after) - 1
+        if end > len(dialogue) or any(role != "user" for role, _ in dialogue[end:]):
+            return False
+        old_ids, pending = set(), {}
+        for old, new in zip(before[1:], after[1:]):
+            old_id = re.match(r'^\{"id": "(call_[a-f0-9]{24})", ', old)
+            new_id = re.match(r'^\{"id": "(call_[A-Za-z0-9]{24})", ', new)
+            if not old_id or not new_id or old[old_id.end():] != new[new_id.end():]:
+                return False
+            if old_id[1] in old_ids or new_id[1] in pending:
+                return False
+            try:
+                call = json.loads(new.removesuffix("\n").removesuffix("\n```"))
+            except (ValueError, RecursionError):
+                return False
+            if not call.get("name"):
+                return False
+            old_ids.add(old_id[1])
+            pending[new_id[1]] = call["name"]
+        if not old_ids.isdisjoint(pending):
+            return False
+        # Parallel tools can finish out of order. Each ID must resolve exactly once.
+        for role, result in dialogue[size:end]:
+            if role != "tool" or not result.startswith("```codex_tool_result\n"):
+                return False
+            try:
+                reply = json.loads(result.removeprefix("```codex_tool_result\n").removesuffix("\n```"))
+            except (ValueError, RecursionError):
+                return False
+            if not isinstance(reply, dict) or not isinstance(reply.get("call_id"), str):
+                return False
+            if not reply.get("name") or pending.pop(reply["call_id"], None) != reply["name"]:
+                return False
+        return not pending
 
     @classmethod
     def _history_matches(

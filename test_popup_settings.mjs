@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 const source = fs.readFileSync('popup.js','utf8');
+const friendly = vm.runInNewContext(source.slice(source.indexOf('function friendlyModelName('), source.indexOf('function cleanTabTitle(')) + '\nfriendlyModelName');
+assert.equal(friendly('gemini-3.7-flash'), '3.7 Flash');
+assert.equal(friendly('Gemini 3.5 Flash'), '3.5 Flash');
+assert.equal(friendly('2.5-pro'), '2.5 Pro');
+for (const name of ['Helium', 'Neon', 'Hydrogen']) assert.equal(friendly('gemini-4-' + name.toLowerCase()), name);
 const helperBody = source.slice(
   source.indexOf('function normalizeMaxParallelTabs('),
   source.indexOf('function renderCurrentTabControl(')
@@ -77,6 +82,7 @@ const openTabs = [
 ];
 const sentTabMsgs = [];
 const createdTabs = [];
+const sessionData = {};
 let onMessageListener = null;
 const eventStub = () => ({ addListener() {}, removeListener() {} });
 const bgChrome = {
@@ -93,7 +99,10 @@ const bgChrome = {
       },
       set: async (patch) => Object.assign(store, patch)
     },
-    session: { get: async () => ({}), set: async () => {} }
+    session: {
+      get: async () => ({ ...sessionData }),
+      set: async patch => Object.assign(sessionData, patch)
+    }
   },
   action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
   alarms: { create: async () => {}, onAlarm: eventStub() },
@@ -112,15 +121,15 @@ const bgChrome = {
       openTabs.push(created);
       return created;
     },
-    update: async () => {},
-    sendMessage: async (tabId, msg) => { sentTabMsgs.push({ tabId, msg }); return { ok: true }; },
+    update: async (id, patch) => Object.assign(openTabs.find(t => t.id === id), patch),
+    sendMessage: async (tabId, msg) => { sentTabMsgs.push({ tabId, msg }); return { ok: true, driverVersion: '2.8.14' }; },
     onUpdated: eventStub(),
     onRemoved: eventStub(),
     onActivated: eventStub()
   },
   scripting: { executeScript: async () => {} }
 };
-const bgCtx = vm.createContext({
+const workerGlobals = {
   chrome: bgChrome,
   console,
   URL,
@@ -130,8 +139,10 @@ const bgCtx = vm.createContext({
   setInterval,
   clearInterval,
   WebSocket: { OPEN: 1, CONNECTING: 0 }
-});
-vm.runInContext(fs.readFileSync('background.js', 'utf8'), bgCtx);
+};
+const workerSource = fs.readFileSync('background.js', 'utf8');
+const bgCtx = vm.createContext({ ...workerGlobals });
+vm.runInContext(workerSource, bgCtx);
 await new Promise((r) => setImmediate(r));
 
 // 1) Default: first 2 tabs managed, 3rd tab overflow (not eligible)
@@ -259,6 +270,39 @@ assert.deepEqual(ackEvent, {
   max_parallel_tabs: 7
 });
 vm.runInContext('socketRuntime.ws = null;', bgCtx);
+
+// Only unlock pages the Bridge locked, including after its worker goes to sleep.
+store.manualTabIds = [901];
+store.manualSessionKeys = [];
+store.maxParallelTabs = 2;
+openTabs.splice(0, openTabs.length, ...[901, 902, 903, 904].map(id => ({
+  id, url: 'https://vertexaisearch.cloud.google.com/home', status: 'complete',
+  autoDiscardable: id !== 902 // another owner already protects 902
+})));
+const flags = () => openTabs.map(t => t.autoDiscardable);
+await bgCtx.injectIntoExistingTabs();
+assert.deepEqual(flags(), [true, false, false, true]);
+const previousSnapshot = await bgCtx.classifyAllVertexTabs();
+await bgCtx.handleBackendCommand({ type: 'set_max_parallel_tabs', max_parallel_tabs: 1 });
+assert.deepEqual(flags(), [true, false, true, true]);
+await bgCtx.broadcastTabTakeoverStates(previousSnapshot);
+assert.deepEqual(flags(), [true, false, true, true], 'a late heartbeat must not undo the lower cap');
+await bgCtx.handleBackendCommand({ type: 'set_max_parallel_tabs', max_parallel_tabs: 2 });
+await bgCtx.handleBackendCommand({ type: 'sync_busy_tabs', busy_tab_ids: [903] });
+await bgCtx.setTabManualState(903, true);
+assert.deepEqual(flags(), [true, false, false, false], 'busy manual page and newly admitted page must stay protected');
+await bgCtx.handleBackendCommand({ type: 'sync_busy_tabs', busy_tab_ids: [] });
+await bgCtx.broadcastTabTakeoverStates();
+assert.deepEqual(flags(), [true, false, true, false]);
+store.enabled = false;
+const restarted = vm.createContext({ ...workerGlobals });
+vm.runInContext(workerSource, restarted);
+await restarted.reportTabStatusToBackend();
+assert.deepEqual(flags(), [true, false, true, true]);
+assert.equal(sessionData.bridgeDiscardLocks.length, 0);
+restarted.clearReconnectTimer();
+restarted.clearHeartbeatInterval();
+console.log('PASS: manual, overflow, busy and disabled tabs retain the correct discard policy across worker restart');
 
 bgCtx.clearReconnectTimer();
 bgCtx.clearHeartbeatInterval();

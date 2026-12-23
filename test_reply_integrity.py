@@ -171,6 +171,48 @@ def test_local_file_and_app_paths_become_clickable_markdown_links_across_chunks(
     assert clean_web_text(raw.split('```codex_tool_call')[0]).strip() == expected_prose
 
 
+@pytest.mark.parametrize('width', [1, 2, 5, 17, 512])
+def test_image_control_tokens_stripped_outside_code_and_pure_marker_turn_rejected(width):
+    from web_text import clean_web_text
+
+    sample = (
+        '普通正文<start_of_image>前半段<end_of_image>后半段，保留行内 `<end_of_image>` 与比较 a < b。\n'
+        '```python\n'
+        'tok = "<end_of_image>"\n'
+        '```<end_of_image>\n'
+        + call(cmd='printf "<end_of_image>"').rstrip('\n') + '<end_of_image>\n'
+    )
+    expected_text = (
+        '普通正文前半段后半段，保留行内 `<end_of_image>` 与比较 a < b。\n'
+        '```python\n'
+        'tok = "<end_of_image>"\n'
+        '```'
+    )
+    processor = ToolStreamProcessor(tools('exec_command'))
+    emitted = []
+    for start in range(0, len(sample), width):
+        emitted.extend(processor.feed(sample[start : start + width]))
+    tail, parsed = processor.finalize()
+    assert ''.join(emitted + tail).strip() == expected_text
+    assert parsed.content == expected_text
+    assert parsed.has_tool_calls
+    assert json.loads(parsed.tool_calls[0]['function']['arguments'])['cmd'] == 'printf "<end_of_image>"'
+    assert clean_web_text('测试 `<end_of_image>` 完毕<end_of_image>') == '测试 `<end_of_image>` 完毕'
+
+    if width == 1:
+        for stream in (False, True):
+            with browser(['[[section:Done]]\n<end_of_image>']) as (client, commands):
+                resp = client.post('/v1/responses', json={'input': 'hi', 'stream': stream})
+                assert '<end_of_image>' not in resp.text
+                if stream:
+                    evts = packets(resp.text)
+                    assert evts[-1]['type'] == 'response.failed'
+                    assert not any(e['type'] == 'response.completed' for e in evts)
+                else:
+                    assert resp.status_code == 502
+                assert len(commands) == 1
+
+
 def test_legacy_inline_code_file_reference_rule_is_upgraded_in_catalog_and_context():
     from configure_codex_context import update_catalog
     from context_builder import ConversationContextBuilder

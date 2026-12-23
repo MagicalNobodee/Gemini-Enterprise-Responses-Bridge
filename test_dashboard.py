@@ -25,6 +25,8 @@ def test_served_dashboard_javascript_parses(tmp_path: Path) -> None:
     with TestClient(create_app(settings)) as client:
         response = client.get("/")
     assert response.status_code == 200
+    for model in ("gemini-4-helium", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.7-flash", "gemini-3.5-flash", "gemini-2.5-pro"):
+        assert f'<option value="{model}">' in response.text
     scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", response.text, re.S | re.I)
     assert scripts, "The dashboard must contain its interactive script"
     for script in scripts:

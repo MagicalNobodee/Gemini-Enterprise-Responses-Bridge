@@ -7,6 +7,8 @@ import contextvars
 import json
 import logging
 import re
+import subprocess
+import sys
 import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -20,15 +22,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, FileResponse
 
 from bridge_hub import (
+    BridgeConnectionLostError,
     BridgeExecutionError,
     BridgeTimeoutError,
     BridgeUnavailableError,
     BrowserBridgeHub,
+    extract_vertex_session_id,
 )
 from config import BridgeSettings
 from agent_policy import (CARBON_CONTEXT_WINDOW, CARBON_AUTO_COMPACT_TOKENS,
                           COMPACTION_INSTRUCTIONS, CODING_WORKFLOW, has_coding_tools,
-                          has_tool_history,
+                          has_tool_history, needs_workspace_recheck,
                           reading_diagnostics, split_checkpoint_history)
 from context_builder import ConversationContextBuilder, PendingCompactionCleanup, extract_dialogue_title
 from dashboard_html import DASHBOARD_HTML, get_dashboard_html
@@ -86,10 +90,12 @@ from responses_api import (
     translate_response,
 )
 from streaming_utils import ClosingStreamingResponse, with_keepalive
-from usage_ledger import UsageLedger, estimate_attachment_input_tokens
+from usage_ledger import UsageLedger, classify_turn_task, estimate_attachment_input_tokens, identify_client
+from schemas import extract_text_content
 from tool_calling import (
     ToolStreamProcessor,
     ToolProtocolError,
+    IncompleteReplyError,
     BrowserTaskFailure,
     build_sse_tool_call_deltas,
     build_tool_system_instructions,
@@ -107,6 +113,87 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("gemini_bridge.server")
+
+
+def _classify_failed_turn_kind(exc: BaseException) -> str:
+    if isinstance(exc, IncompleteReplyError):
+        return "interrupted"
+    if isinstance(exc, ToolProtocolError):
+        return "protocol_error"
+    if isinstance(exc, BrowserTaskFailure):
+        return "upstream_task_failure"
+    return "interrupted"
+
+
+_PRE_SUBMIT_RECOVERABLE_BRIDGE_MARKERS = (
+    "工作页驱动未就绪",
+    "Receiving end does not exist",
+    "页面消息响应超时",
+    "等待历史会话输入框就绪超时",
+    "历史会话页面未加载出任何历史对话记录",
+)
+
+_NON_RETRYABLE_BRIDGE_ERROR_MARKERS = (
+    "ERR_GEMINI_SUBMISSION_UNCERTAIN",
+    "等待 Gemini Enterprise 页面回复超时",
+    "网页回复在时限内未完成",
+    "提交后仍有附件留在输入框",
+    "生成回复的 Gemini 工作页已关闭",
+)
+
+
+def _is_recoverable_pre_submit_bridge_error(exc: BaseException) -> bool:
+    if not isinstance(exc, BridgeExecutionError):
+        return False
+    text = str(exc or "")
+    return any(marker in text for marker in _PRE_SUBMIT_RECOVERABLE_BRIDGE_MARKERS)
+
+
+def _is_non_retryable_bridge_error(exc: BaseException) -> bool:
+    if isinstance(exc, (BridgeConnectionLostError, BridgeTimeoutError)):
+        return True
+    if isinstance(exc, BridgeExecutionError):
+        text = str(exc or "")
+        return any(marker in text for marker in _NON_RETRYABLE_BRIDGE_ERROR_MARKERS)
+    return False
+
+
+def _trim_continuation_overlap(already_sent: str, continuation: str) -> str:
+    if not continuation:
+        return ""
+    cleaned = re.sub(
+        r"^\s*<already_sent_tail>.*?</already_sent_tail>\s*",
+        "",
+        continuation,
+        count=1,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if not already_sent or not cleaned:
+        return cleaned
+    max_overlap = min(len(already_sent), len(cleaned), 240)
+    for k in range(max_overlap, 3, -1):
+        suffix = already_sent[-k:]
+        if suffix.strip() and cleaned.startswith(suffix):
+            return cleaned[k:]
+    return cleaned
+
+
+def _local_client(peer_port: int, gateway_port: int) -> str:
+    """Resolve only the exact loopback connection, without storing process details."""
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-a", f"-iTCP:{peer_port}", "-sTCP:ESTABLISHED", "-Fcn"],
+            capture_output=True, text=True, errors="replace", timeout=0.5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    process = ""
+    for line in result.stdout.splitlines():
+        if line.startswith("c"):
+            process = line[1:]
+        elif line == f"n127.0.0.1:{peer_port}->127.0.0.1:{gateway_port}":
+            return identify_client(process)
+    return "unknown"
 
 
 def _openai_error_response(
@@ -131,7 +218,11 @@ def _openai_error_response(
     )
 
 
-def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
+def create_app(
+    settings: Optional[BridgeSettings] = None,
+    *,
+    startup_browser_grace_seconds: float = 0.0,
+) -> FastAPI:
     cfg = settings or BridgeSettings.from_env()
     cb_host = "127.0.0.1" if cfg.host in {"0.0.0.0", "::"} else cfg.host
     cb_host_url = f"[{cb_host}]" if (":" in cb_host and not cb_host.startswith("[")) else cb_host
@@ -141,6 +232,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
         max_parallel_tabs=cfg.max_parallel_tabs,
         auto_spawn_tabs=cfg.auto_spawn_tabs,
         session_affinity_ttl_seconds=cfg.session_affinity_ttl_seconds,
+        startup_grace_seconds=startup_browser_grace_seconds,
     )
     context_builder = ConversationContextBuilder(
         default_mode=cfg.context_mode,
@@ -182,6 +274,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
     init_tun = tunnel_manager.snapshot()
     if init_tun.get("running") and init_tun.get("active_url") and tunnel_manager.auto_sync_public_url and not distribution.public_base_url:
         distribution.update_policy(public_base_url=str(init_tun["active_url"]))
+    _client_var = contextvars.ContextVar("ledger_client", default="unknown")
     _principal_var: contextvars.ContextVar[Optional[RequestPrincipal]] = contextvars.ContextVar(
         "bridge_principal", default=None
     )
@@ -375,7 +468,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             sections.append(CODING_WORKFLOW)
         return "\n\n".join(filter(None, sections))
 
-    def record_context(request: ChatCompletionRequest, prepared, attachments=(), historical_images=()) -> None:
+    def record_context(request: ChatCompletionRequest, prepared, attachments=(), historical_images=(), *, text_tokens: int) -> None:
         if not current_principal().is_host:
             return
         nonlocal diagnostic_request
@@ -384,7 +477,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
         context_diagnostics.update(
             model=request.model or cfg.default_model, strategy=prepared.strategy_used,
             reset_chat=prepared.reset_chat, web_prompt_characters=len(prepared.prompt),
-            estimated_logical_input_tokens=estimate_tokens(prompt_for_usage(request)),
+            estimated_logical_input_tokens=text_tokens,
             uploaded_attachments=sum(att["id"] in prepared.prompt for att in attachments),
             historical_images_referenced=len(historical_images),
             **reading_diagnostics(request.messages),
@@ -427,16 +520,20 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
         if strict_session_affinity:
             matching_slots = [k for k in matching_slots if hub._slots[k].pinned_session_id == explicit_session_id]
         aff_slot = None if (ephemeral_probe or ephemeral_compaction) else hub.get_affinity_slot_key(explicit_session_id)
+        aff_has_live_conv = bool(
+            aff_slot
+            and aff_slot in ready_keys
+            and context_builder.has_active_conversation(aff_slot)
+        )
         archived_match = None
-        if not (ephemeral_probe or ephemeral_compaction) and aff_slot not in ready_keys and not matching_slots:
+        if not (ephemeral_probe or ephemeral_compaction) and not aff_has_live_conv and not matching_slots:
             archived_match = context_builder.find_archived_session(
                 request_messages,
                 model=model_name,
                 explicit_session_id=explicit_session_id,
                 tenant_id=tenant_id,
+                strict_session_affinity=strict_session_affinity,
             )
-            if strict_session_affinity and archived_match and archived_match.explicit_session_id != explicit_session_id:
-                archived_match = None
 
         ephemeral_aux = bool(
             ephemeral_compaction
@@ -494,6 +591,21 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             resumed_from_archive = False
             if ephemeral_probe:
                 context_builder.mark_ephemeral_probe_slot(slot.slot_key)
+            if strict_session_affinity and effective_sid:
+                # The chosen slot and the thread archive may have changed while the request queued.
+                bound = context_builder.has_thread_binding(slot.slot_key, effective_sid, tenant_id)
+                mounted_vsid = extract_vertex_session_id(context_builder.get_session_url(slot.slot_key))
+                live_vsid = extract_vertex_session_id(slot.tab_url or "")
+                if archived_match or not bound or mounted_vsid != live_vsid:
+                    archived_match = context_builder.find_archived_session(
+                        request_messages, model=model_name, explicit_session_id=effective_sid,
+                        tenant_id=tenant_id, strict_session_affinity=True,
+                    )
+                    if context_builder.has_active_conversation(slot.slot_key) and (
+                        not bound or mounted_vsid != live_vsid
+                        or (archived_match and archived_match.vertex_session_id != mounted_vsid)
+                    ):
+                        context_builder.evict_slot_to_archive(slot.slot_key)
             if archived_match is not None and not context_builder.has_active_conversation(slot.slot_key):
                 resumed_ok = await hub.navigate_slot_to_session(slot, archived_match.session_url)
                 if resumed_ok:
@@ -505,23 +617,26 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                     )
                     resumed_from_archive = True
                 else:
-                    context_builder.delete_archived_session(archived_match.archive_key)
+                    if strict_session_affinity and effective_sid:
+                        raise BridgeUnavailableError("暂时无法打开此 Codex 会话原有的 Gemini 聊天，请稍后重试。")
+                    if slot.last_open_session_redirected:
+                        context_builder.delete_archived_session(archived_match.archive_key)
+                    context_builder.mark_slot_evicted_vsid(
+                        slot.slot_key, archived_match.vertex_session_id
+                    )
                     context_builder.invalidate_session(slot.slot_key)
             try:
                 yield slot, effective_sid, resumed_from_archive
             except BaseException as exc:
-                if isinstance(exc, ToolProtocolError):
-                    err_kind = "protocol_error"
-                elif isinstance(exc, BrowserTaskFailure):
-                    err_kind = "upstream_task_failure"
-                else:
-                    err_kind = "interrupted"
+                err_kind = _classify_failed_turn_kind(exc)
                 preserved = context_builder.record_failed_turn(
                     slot.slot_key,
                     kind=err_kind,
                     reason=str(exc),
                     submitted=bool(slot.last_dispatch_submitted),
                     tab_reset=bool(slot.last_dispatch_tab_reset),
+                    verified_session_id=effective_sid if strict_session_affinity else None,
+                    fallback_session_url=slot.tab_url or "",
                 )
                 if isinstance(exc, (ToolProtocolError, BrowserTaskFailure)):
                     logger.warning(
@@ -669,6 +784,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
         t_label = "本机直连" if principal_obj.is_host else f"客户端 · {principal_obj.name}"
         clean_sid = _unscope_session_header(kwargs.pop("session_id", None), principal_obj) or ""
         rec = usage_ledger.record_request(
+            client=_client_var.get(),
             tenant_id=principal_obj.tenant_id,
             tenant_name=t_label,
             client_ip=principal_obj.client_ip,
@@ -755,6 +871,21 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             x_api_key=x_api_key,
         )
         _principal_var.set(principal)
+        # Keep source independent of endpoint, model and permission checks.
+        headers = http_request.headers
+        client = identify_client(principal.name) if not principal.is_host else "unknown"
+        if client == "unknown":
+            explicit = headers.get("x-bridge-client", "").strip().lower()
+            client = "dashboard" if explicit == "dashboard" else identify_client(explicit)
+        if client == "unknown":
+            client = identify_client(headers.get("originator", "") + " " + headers.get("user-agent", ""))
+        peer = http_request.client
+        server_addr = http_request.scope.get("server")
+        if (client == "unknown" and sys.platform == "darwin" and principal.is_host
+                and http_request.method == "POST" and peer and peer.host == "127.0.0.1"
+                and peer.port and server_addr and server_addr[1]):
+            client = await asyncio.to_thread(_local_client, peer.port, server_addr[1])
+        _client_var.set(client)
         _public_base_url_var.set(
             resolve_public_base_url(http_request, distribution.public_base_url, callback_origin)
         )
@@ -787,6 +918,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             t_id = p_obj.tenant_id if p_obj else "external_unauth"
             t_name = ("本机直连" if p_obj.is_host else f"客户端 · {p_obj.name}") if p_obj else "未授权外部请求"
             usage_ledger.record_failed_request(
+                client=_client_var.get(),
                 task_type="responses" if "/responses" in req.url.path else "chat",
                 tenant_id=t_id,
                 tenant_name=t_name,
@@ -810,6 +942,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             t_name = "本机直连" if p_obj.is_host else f"客户端 · {p_obj.name}"
             distribution.record_usage(p_obj, error=True)
             usage_ledger.record_failed_request(
+                client=_client_var.get(),
                 task_type="responses" if "/responses" in req.url.path else "chat",
                 tenant_id=p_obj.tenant_id,
                 tenant_name=t_name,
@@ -1453,15 +1586,19 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             return
         await websocket.accept()
         query_cid = websocket.query_params.get("client_id")
-        client = await hub.register_websocket(websocket, client_id=query_cid)
+        query_ext_id = websocket.query_params.get("extension_id") or ""
+        client = await hub.register_websocket(
+            websocket,
+            client_id=query_cid,
+            extension_id=query_ext_id,
+            worker_id=(websocket.query_params.get("worker_id") or "")[:128],
+        )
         logger.info("浏览器扩展前端已挂载 (%s)", client.client_id)
         try:
             while True:
                 data = await websocket.receive_json()
                 if isinstance(data, dict):
-                    reply_packet = await hub.handle_browser_event(client.client_id, data)
-                    if reply_packet is not None:
-                        await websocket.send_json(reply_packet)
+                    await hub.handle_websocket_event(client, websocket, data)
         except WebSocketDisconnect:
             logger.info("浏览器扩展前端已断开连接 (%s)", client.client_id)
         except Exception as exc:
@@ -1549,11 +1686,13 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
     @app.post("/v1/chat/completions/tools", dependencies=[Depends(verify_api_key)])
     async def chat_tools(
         request: ChatCompletionRequest,
+        raw_request: Request,
         x_session_id: Optional[str] = Header(default=None),
         x_bridge_session: Optional[str] = Header(default=None),
     ) -> Any:
         return await chat_completions(
             request=request,
+            raw_request=raw_request,
             x_session_id=x_session_id,
             x_bridge_session=x_bridge_session,
         )
@@ -2033,7 +2172,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             )
             try:
                 upstream = await chat_completions(
-                    request, x_session_id=forwarded_x_sid,
+                    request, raw_request, x_session_id=forwarded_x_sid,
                     x_bridge_session=raw_request.headers.get("x-bridge-session"))
             finally:
                 _consumed_compactions_var.reset(cmp_in_tok)
@@ -2116,7 +2255,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             cmp_tok = _ledger_task_var.set("compaction")
             rec_tok = _latest_compaction_rec_var.set(None)
             try:
-                result = await chat_completions(request, x_session_id=None, x_bridge_session=None)
+                result = await chat_completions(request, raw_request, x_session_id=None, x_bridge_session=None)
                 comp_rec = _latest_compaction_rec_var.get()
             finally:
                 _latest_compaction_rec_var.reset(rec_tok)
@@ -2160,11 +2299,63 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
     @app.post("/chat/completions", dependencies=[Depends(verify_api_key)], include_in_schema=False)
     async def chat_completions(
         request: ChatCompletionRequest,
+        raw_request: Request,
         x_session_id: Optional[str] = Header(default=None),
         x_bridge_session: Optional[str] = Header(default=None),
         x_bridge_probe: Optional[str] = Header(default=None),
         x_thread_id: Optional[str] = Header(default=None),
         thread_id: Optional[str] = Header(default=None, alias="thread-id"),
+    ) -> Any:
+        if _client_var.get() == "unknown":
+            for message in request.messages:
+                if message.role not in ("system", "developer"):
+                    break
+                system = extract_text_content(message.content)
+                if "商汤小浣熊" in system and ("Box-Agent" in system or "RaccoonWork" in system):
+                    _client_var.set("raccoon")
+                    break
+                if "TraeCode" in system and "TraeWork" in system:
+                    _client_var.set("trae")
+                    break
+                if system.lstrip().startswith("You are Codex,"):
+                    _client_var.set("codex")
+                    break
+        args = (request, x_session_id, x_bridge_session, x_bridge_probe, x_thread_id, thread_id)
+        if request.stream:
+            # StreamingResponse owns receive while streaming.
+            return await _complete_chat(*args)
+
+        async def work():
+            result = await _complete_chat(*args)
+            return result, _latest_compaction_rec_var.get()
+
+        # FastAPI has consumed the entire JSON body. Only an explicit disconnect
+        # cancels this request, including time spent queued or awaiting a retry.
+        job = asyncio.create_task(work())
+        disconnect = asyncio.create_task(raw_request.receive())
+        try:
+            done, _ = await asyncio.wait((job, disconnect), return_when=asyncio.FIRST_COMPLETED)
+            if job not in done and not disconnect.cancelled() and disconnect.exception() is None:
+                if disconnect.result()["type"] == "http.disconnect":
+                    logger.info("Client disconnected before completion; cancelling pending work")
+                    return JSONResponse(status_code=499, content={"error": "client disconnected"})
+            result, record = await job
+            # The compact endpoint consumes this context variable in its caller.
+            _latest_compaction_rec_var.set(record)
+            return result
+        finally:
+            for task in (job, disconnect):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(job, disconnect, return_exceptions=True)
+
+    async def _complete_chat(
+        request: ChatCompletionRequest,
+        x_session_id: Optional[str],
+        x_bridge_session: Optional[str],
+        x_bridge_probe: Optional[str],
+        x_thread_id: Optional[str],
+        thread_id: Optional[str],
     ) -> Any:
         if not request.messages:
             return _openai_error_response(
@@ -2207,14 +2398,21 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
         norm_tool_choice = normalize_tool_choice(request.tool_choice, request.function_call)
         tools_active = is_tool_generation_enabled(norm_tools, norm_tool_choice)
         request_task_type = _ledger_task_var.get()
+        translating_responses = request_task_type == "responses"
         is_compaction_req = bool(
             request_task_type == "compaction"
             or context_builder.is_compaction_messages(request.messages)
         )
+        if is_compaction_req:
+            request_task_type = "compaction"
+        if (upstream == 'browser' and request_task_type == 'responses' and not is_probe_req
+                and not request.response_format and norm_tool_choice in (None, 'auto')
+                and needs_workspace_recheck(request.messages, norm_tools)):
+            norm_tool_choice = 'required'
+        coding_tools_mode = has_coding_tools(norm_tools) or has_tool_history(request.messages)
         skip_historical_attachments = upstream == "browser" and (
             is_compaction_req
-            or has_coding_tools(norm_tools)
-            or has_tool_history(request.messages)
+            or coding_tools_mode
         )
         old_image_markers = (
             historical_image_markers(
@@ -2225,6 +2423,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             if skip_historical_attachments
             else set()
         )
+        pending_skipped_markers: set[str] = set()
         try:
             input_attachments = collect_attachments(
                 request.messages,
@@ -2234,14 +2433,49 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                 pending_only=True,
                 compaction=is_compaction_req,
                 tenant_id=principal.tenant_id,
+                skipped_markers_out=pending_skipped_markers,
             )
         except InvalidAttachmentError as exc:
             return _openai_error_response(400, str(exc), "invalid_request_error", exc.error_code)
         except ValueError as exc:
             return _openai_error_response(400, str(exc), "invalid_request_error", "invalid_attachment")
 
+        input_attachment_ids = {
+            str(a.get("id")) for a in (input_attachments or ()) if isinstance(a, dict) and a.get("id")
+        }
+
+        def _filter_and_count_outputs(
+            raw_saved: Sequence[Dict[str, Any]],
+            *,
+            turn_atts: Sequence[Dict[str, Any]],
+            has_tool_calls: bool,
+        ) -> tuple[list[Dict[str, Any]], int, int]:
+            known_ids = input_attachment_ids | {
+                str(a.get("id")) for a in (turn_atts or ()) if isinstance(a, dict) and a.get("id")
+            }
+            cleaned = [a for a in (raw_saved or ()) if a.get("file_id") not in known_ids]
+            if has_tool_calls:
+                return cleaned, 0, 0
+            img_cnt = sum(1 for a in cleaned if a.get("category") == "image" and a.get("mime_type") != "image/svg+xml")
+            vid_cnt = sum(1 for a in cleaned if a.get("category") == "video")
+            return cleaned, img_cnt, vid_cnt
+
         completion_id = uuid.uuid4().hex
         created_ts = int(time.time())
+
+        def client_stream(source: AsyncIterator[str], wire_model: str) -> AsyncIterator[str]:
+            # Count silence at the client boundary, including time spent buffering
+            # tool arguments. Task classification (e.g. compaction) is independent.
+            if translating_responses:
+                # The Responses adapter turns SSE comments into response.in_progress.
+                return with_keepalive(source)
+            # Trae and other Chat clients may drop comments before their idle timer.
+            chunk = build_chat_completion_chunk(
+                request_id=completion_id, model=wire_model,
+                delta={"content": ""}, created=created_ts,
+            )
+            return with_keepalive(source, frame=f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n")
+
         req_started_mono = time.monotonic()
         prompt_preview_text = "[一键模型连通体检]" if is_probe_req else ("[上下文压缩归档]" if is_compaction_req else _extract_messages_preview(request.messages))
         clean_visible_sid = _unscope_session_header(explicit_session_id, principal) or ""
@@ -2266,12 +2500,14 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
         # ---------------- Option 1: Official GCloud Upstream ----------------
         usage_prompt = prompt_for_usage(request)
         input_att_tokens = estimate_attachment_input_tokens(input_attachments)
-        logical_in_tokens = estimate_tokens(usage_prompt) + input_att_tokens
+        usage_text_tokens = estimate_tokens(usage_prompt)
+        logical_in_tokens = usage_text_tokens + input_att_tokens
 
         def _resolve_turn_attachments(prepared) -> tuple[list[dict[str, Any]], set[str]]:
+            base_skipped = old_image_markers | pending_skipped_markers
             if skip_historical_attachments or prepared.strategy_used not in {"smart_packed_context", "transcript"}:
-                return input_attachments, old_image_markers
-            return collect_rebuild_attachments(
+                return input_attachments, base_skipped
+            rebuilt_atts, rebuild_skipped = collect_rebuild_attachments(
                 request.messages,
                 input_attachments,
                 file_store=file_store,
@@ -2279,6 +2515,8 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                 image_output_dir=image_output_dir,
                 tenant_id=principal.tenant_id,
             )
+            kept_ids = {str(a.get("id")) for a in rebuilt_atts if isinstance(a, dict) and a.get("id")}
+            return rebuilt_atts, (rebuild_skipped | pending_skipped_markers) - kept_ids
 
         if upstream == "gcloud":
             if input_attachments or has_any_attachment_parts(request.messages):
@@ -2307,6 +2545,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                 except GCloudUpstreamError as exc:
                     distribution.record_usage(principal, error=True)
                     usage_ledger.record_failed_request(
+                        client=_client_var.get(),
                         request_id=completion_id,
                         requested_model=model_name,
                         task_type=request_task_type,
@@ -2341,6 +2580,12 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                     finish_reason=parsed.finish_reason,
                 )
                 gc_usage = resp_gcloud.get("usage") or {}
+                gc_task_type, gc_audio_cnt = classify_turn_task(
+                    request_task_type,
+                    is_compaction=is_compaction_req,
+                    input_attachments=input_attachments,
+                    coding_tools_active=coding_tools_mode,
+                )
                 _record_request_with_tenant(
                     principal,
                     request_id=completion_id,
@@ -2348,8 +2593,9 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                     prompt_tokens=logical_in_tokens,
                     completion_tokens=int(gc_usage.get("completion_tokens") or 0),
                     gcloud_fallback_model=cfg.gcp_vertex_model,
-                    task_type=request_task_type,
+                    task_type=gc_task_type,
                     strategy="gcloud_direct",
+                    audio_requests=gc_audio_cnt,
                     slot_key="gcloud",
                     session_id=explicit_session_id,
                     prompt_preview=prompt_preview_text,
@@ -2420,6 +2666,12 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                         completion_usage_str = json.dumps(parsed.tool_calls, ensure_ascii=False)
                     else:
                         completion_usage_str = parsed.content or ""
+                    gc_s_task_type, gc_s_audio_cnt = classify_turn_task(
+                        request_task_type,
+                        is_compaction=is_compaction_req,
+                        input_attachments=input_attachments,
+                        coding_tools_active=coding_tools_mode,
+                    )
                     _record_request_with_tenant(
                         principal,
                         request_id=completion_id,
@@ -2427,8 +2679,9 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                         prompt_tokens=logical_in_tokens,
                         completion_tokens=estimate_tokens(completion_usage_str),
                         gcloud_fallback_model=cfg.gcp_vertex_model,
-                        task_type=request_task_type,
+                        task_type=gc_s_task_type,
                         strategy="gcloud_stream",
+                        audio_requests=gc_s_audio_cnt,
                         slot_key="gcloud",
                         session_id=explicit_session_id,
                         prompt_preview=prompt_preview_text,
@@ -2463,7 +2716,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(
-                with_keepalive(gcloud_sse()),
+                client_stream(gcloud_sse(), model_name),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -2473,7 +2726,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             )
 
         # ---------------- Option 2: Parallel Browser-in-the-loop Worker Pool ----------------
-        if not hub.has_ready_client():
+        if not await hub.wait_for_ready_client():
             return _openai_error_response(
                 status_code=503,
                 message=(
@@ -2520,55 +2773,175 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                             slot_key=session_key,
                             tab_id=slot.tab_id,
                         )
-                    prepared = context_builder.build(
-                        messages=request.messages,
-                        model=model_name,
-                        session_key=session_key,
-                        tools=norm_tools,
-                        tool_choice=norm_tool_choice,
-                        parallel_tool_calls=request.parallel_tool_calls,
-                        response_format=request.response_format,
-                    )
-                    turn_attachments, turn_skipped_markers = _resolve_turn_attachments(prepared)
-                    prepared.prompt = reference_historical_images(prepared.prompt, turn_skipped_markers)
-                    sent_attachments = [att for att in turn_attachments if att["id"] in prepared.prompt]
-                    turn_logical_in_tokens = estimate_tokens(usage_prompt) + estimate_attachment_input_tokens(turn_attachments)
-                    record_context(request, prepared, turn_attachments, turn_skipped_markers)
-                    if resumed_from_archive and principal.is_host:
-                        context_diagnostics["resumed_archived_session"] = True
-                    raw_out_images: list[dict[str, Any]] = []
-                    raw_out_files: list[dict[str, Any]] = []
-                    raw_reply = await hub.dispatch_complete_on_slot(
-                        slot=slot,
-                        prompt=prepared.prompt,
-                        target_model=target_web_model,
-                        reset_chat=prepared.reset_chat,
-                        suppress_citations=suppress_citations,
-                        request_timeout=cfg.request_timeout_seconds,
-                        attachments=sent_attachments,
-                        output_images=raw_out_images,
-                        output_files=raw_out_files,
-                    )
-                    if superseded_compactions:
-                        schedule_compaction_resets(superseded_compactions, exclude_slot_key=session_key)
-                    saved_outputs = persist_browser_outputs(
-                        raw_out_images,
-                        raw_out_files,
-                        image_output_dir,
-                        file_store,
-                        pub_base_url,
-                        tenant_id=principal.tenant_id,
-                    )
-                    parsed = parse_assistant_output(
-                        raw_reply, tools=norm_tools, tool_choice=norm_tool_choice,
-                        parallel_tool_calls=request.parallel_tool_calls,
-                        response_format=request.response_format,
-                    )
-                    record_reply_protocol(parsed, session_key, request)
-                    if saved_outputs and not parsed.has_tool_calls and not json_mode_active:
-                        md_links = format_artifacts_markdown(saved_outputs, parsed.content or "")
-                        if md_links and (not tools_active or not (parsed.content or "").strip()):
-                            parsed.content = ((parsed.content or "").rstrip() + "\n\n" + md_links).strip()
+                    max_auto_retries = max(0, int(cfg.max_auto_retries))
+                    for auto_retry_idx in range(max_auto_retries + 1):
+                        try:
+                            prepared = context_builder.build(
+                                messages=request.messages,
+                                model=model_name,
+                                session_key=session_key,
+                                verified_session_id=effective_sid if verified_thread_id else None,
+                                tools=norm_tools,
+                                tool_choice=norm_tool_choice,
+                                parallel_tool_calls=request.parallel_tool_calls,
+                                response_format=request.response_format,
+                            )
+                            turn_attachments, turn_skipped_markers = _resolve_turn_attachments(prepared)
+                            prepared.prompt = reference_historical_images(prepared.prompt, turn_skipped_markers)
+                            sent_attachments = [att for att in turn_attachments if att["id"] in prepared.prompt]
+                            turn_logical_in_tokens = usage_text_tokens + estimate_attachment_input_tokens(turn_attachments)
+                            record_context(request, prepared, turn_attachments, turn_skipped_markers, text_tokens=usage_text_tokens)
+                            if resumed_from_archive and principal.is_host:
+                                context_diagnostics["resumed_archived_session"] = True
+                            raw_out_images: list[dict[str, Any]] = []
+                            raw_out_files: list[dict[str, Any]] = []
+                            raw_reply = ""
+                            for delta_attempt in range(2):
+                                expected_vsid = (
+                                    extract_vertex_session_id(
+                                        context_builder.get_session_url(session_key) or slot.tab_url or ""
+                                    )
+                                    if prepared.strategy_used == "smart_incremental_delta"
+                                    else ""
+                                )
+                                require_existing_history = bool(
+                                    prepared.strategy_used == "smart_incremental_delta"
+                                )
+                                raw_out_images = []
+                                raw_out_files = []
+                                try:
+                                    raw_reply = await hub.dispatch_complete_on_slot(
+                                        slot=slot,
+                                        prompt=prepared.prompt,
+                                        target_model=target_web_model,
+                                        reset_chat=prepared.reset_chat,
+                                        suppress_citations=suppress_citations,
+                                        request_timeout=cfg.request_timeout_seconds,
+                                        attachments=sent_attachments,
+                                        output_images=raw_out_images,
+                                        output_files=raw_out_files,
+                                        require_existing_history=require_existing_history,
+                                        expected_session_id=expected_vsid or None,
+                                    )
+                                    break
+                                except BridgeExecutionError as exc:
+                                    if (
+                                        delta_attempt == 0
+                                        and not slot.last_dispatch_submitted
+                                        and "ERR_EMPTY_SESSION_FOR_DELTA" in str(exc)
+                                    ):
+                                        if verified_thread_id and effective_sid:
+                                            context_builder.evict_slot_to_archive(session_key)
+                                            raise BridgeUnavailableError("原 Gemini 聊天的记录尚未加载，请稍后重试。") from exc
+                                        logger.warning(
+                                            "Slot %s empty history detected before incremental submit; rebuilding packed context",
+                                            session_key,
+                                        )
+                                        resumed_from_archive = False
+                                        context_diagnostics.pop("resumed_archived_session", None)
+                                        if expected_vsid:
+                                            context_builder.mark_slot_evicted_vsid(session_key, expected_vsid)
+                                        context_builder.invalidate_session(session_key)
+                                        prepared = context_builder.build(
+                                            messages=request.messages,
+                                            model=model_name,
+                                            session_key=session_key,
+                                            tools=norm_tools,
+                                            tool_choice=norm_tool_choice,
+                                            parallel_tool_calls=request.parallel_tool_calls,
+                                            response_format=request.response_format,
+                                        )
+                                        turn_attachments, turn_skipped_markers = _resolve_turn_attachments(prepared)
+                                        prepared.prompt = reference_historical_images(prepared.prompt, turn_skipped_markers)
+                                        sent_attachments = [att for att in turn_attachments if att["id"] in prepared.prompt]
+                                        turn_logical_in_tokens = usage_text_tokens + estimate_attachment_input_tokens(turn_attachments)
+                                        record_context(request, prepared, turn_attachments, turn_skipped_markers, text_tokens=usage_text_tokens)
+                                        continue
+                                    raise
+                            if superseded_compactions:
+                                schedule_compaction_resets(superseded_compactions, exclude_slot_key=session_key)
+                                superseded_compactions = []
+                            saved_outputs = persist_browser_outputs(
+                                raw_out_images,
+                                raw_out_files,
+                                image_output_dir,
+                                file_store,
+                                pub_base_url,
+                                tenant_id=principal.tenant_id,
+                            )
+                            parsed = parse_assistant_output(
+                                raw_reply, tools=norm_tools, tool_choice=norm_tool_choice,
+                                parallel_tool_calls=request.parallel_tool_calls,
+                                response_format=request.response_format,
+                            )
+                            record_reply_protocol(parsed, session_key, request)
+                            saved_outputs, billable_img_cnt, billable_vid_cnt = _filter_and_count_outputs(
+                                saved_outputs,
+                                turn_atts=turn_attachments,
+                                has_tool_calls=parsed.has_tool_calls,
+                            )
+                            if saved_outputs and not parsed.has_tool_calls and not json_mode_active:
+                                md_links = format_artifacts_markdown(saved_outputs, parsed.content or "")
+                                if md_links and (not tools_active or not (parsed.content or "").strip()):
+                                    parsed.content = ((parsed.content or "").rstrip() + "\n\n" + md_links).strip()
+                            if (
+                                not parsed.has_tool_calls
+                                and not (parsed.content or "").strip()
+                                and not saved_outputs
+                                and not json_mode_active
+                                and bool((raw_reply or "").strip())
+                            ):
+                                raise ToolProtocolError("网页端仅返回内部控制标记或空白，未交付有效答复。")
+                            break
+                        except (BridgeExecutionError, BridgeTimeoutError, ToolProtocolError, BrowserTaskFailure) as exc:
+                            slot_client = hub._clients.get(slot.client_id)
+                            was_submitted = bool(slot.last_dispatch_submitted)
+                            pre_submit_recoverable = (
+                                not was_submitted
+                                and _is_recoverable_pre_submit_bridge_error(exc)
+                            )
+                            can_auto_retry = (
+                                auto_retry_idx < max_auto_retries
+                                and not _is_non_retryable_bridge_error(exc)
+                                and ((was_submitted and bool(slot.tab_ready)) or pre_submit_recoverable)
+                                and bool(slot_client and slot_client.is_alive())
+                            )
+                            if not can_auto_retry:
+                                raise
+                            err_kind = _classify_failed_turn_kind(exc)
+                            preserved = context_builder.record_failed_turn(
+                                session_key,
+                                kind=err_kind,
+                                reason=str(exc),
+                                submitted=was_submitted,
+                                tab_reset=bool(slot.last_dispatch_tab_reset),
+                                verified_session_id=effective_sid if verified_thread_id else None,
+                                fallback_session_url=slot.tab_url or "",
+                            )
+                            if (
+                                verified_thread_id
+                                and not preserved
+                                and prepared.strategy_used == "smart_incremental_delta"
+                                and not context_builder.is_poisoned_reset_slot(session_key)
+                            ):
+                                raise BridgeUnavailableError("原 Gemini 聊天暂时中断，请稍后重试。") from exc
+                            if isinstance(exc, (ToolProtocolError, BrowserTaskFailure)):
+                                hub.record_reply_error(slot, str(exc))
+                            logger.warning(
+                                "Auto-retrying browser completion (%d/%d, kind=%s, preserved=%s) on slot=%s: %s",
+                                auto_retry_idx + 1,
+                                max_auto_retries,
+                                err_kind,
+                                preserved,
+                                session_key,
+                                exc,
+                            )
+                            resumed_from_archive = False
+                            slot.last_dispatch_submitted = False
+                            slot.last_dispatch_tab_reset = False
+                            if pre_submit_recoverable:
+                                await asyncio.sleep(1.0 if "历史会话" in str(exc) else 0.35)
+                            continue
                     slot.pending_tool_call_until = (
                         time.time() + 60.0 if parsed.has_tool_calls else 0.0
                     )
@@ -2635,6 +3008,14 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                             tenant_id=principal.tenant_id,
                         )
                         slot_ctx = context_builder.get_slot_context_metrics(session_key) or {}
+                    eff_task_type, eff_audio_cnt = classify_turn_task(
+                        request_task_type,
+                        is_compaction=is_compaction_req,
+                        images_generated=billable_img_cnt,
+                        videos_generated=billable_vid_cnt,
+                        input_attachments=turn_attachments,
+                        coding_tools_active=coding_tools_mode,
+                    )
                     _record_request_with_tenant(
                         principal,
                         request_id=completion_id,
@@ -2642,12 +3023,13 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                         prompt_tokens=turn_logical_in_tokens,
                         completion_tokens=estimate_tokens(comp_for_ledger),
                         browser_active_model=effective_slot_model,
-                        task_type=request_task_type,
+                        task_type=eff_task_type,
                         strategy=prepared.strategy_used,
                         cached_tokens=reused_toks,
                         delta_prompt_tokens=max(0, turn_logical_in_tokens - reused_toks),
-                        images_generated=sum(1 for a in (saved_outputs or []) if a.get("category") == "image"),
-                        videos_generated=sum(1 for a in (saved_outputs or []) if a.get("category") == "video"),
+                        images_generated=billable_img_cnt,
+                        videos_generated=billable_vid_cnt,
+                        audio_requests=eff_audio_cnt,
                         slot_key=session_key,
                         tab_id=slot.tab_id,
                         session_id=effective_sid or explicit_session_id,
@@ -2663,6 +3045,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             except BridgeUnavailableError as exc:
                 distribution.record_usage(principal, error=True)
                 usage_ledger.record_failed_request(
+                    client=_client_var.get(),
                     request_id=completion_id, requested_model=model_name, task_type=request_task_type,
                     tenant_id=principal.tenant_id, tenant_name=t_label_for_err, client_ip=principal.client_ip,
                     session_id=clean_visible_sid, prompt_preview=prompt_preview_text,
@@ -2673,6 +3056,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             except BridgeTimeoutError as exc:
                 distribution.record_usage(principal, error=True)
                 usage_ledger.record_failed_request(
+                    client=_client_var.get(),
                     request_id=completion_id, requested_model=model_name, task_type=request_task_type,
                     tenant_id=principal.tenant_id, tenant_name=t_label_for_err, client_ip=principal.client_ip,
                     session_id=clean_visible_sid, prompt_preview=prompt_preview_text,
@@ -2683,6 +3067,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             except (BridgeExecutionError, ToolProtocolError, BrowserTaskFailure) as exc:
                 distribution.record_usage(principal, error=True)
                 usage_ledger.record_failed_request(
+                    client=_client_var.get(),
                     request_id=completion_id, requested_model=model_name, task_type=request_task_type,
                     tenant_id=principal.tenant_id, tenant_name=t_label_for_err, client_ip=principal.client_ip,
                     session_id=clean_visible_sid, prompt_preview=prompt_preview_text,
@@ -2751,7 +3136,6 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             finish_reason = "stop"
             completion_usage_str = ""
             prompt_for_usage_str = usage_prompt
-            last_sse_ts = time.monotonic()
             emitted_content: list[str] = []
 
             try:
@@ -2779,88 +3163,280 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                             slot_key=session_key,
                             tab_id=slot.tab_id,
                         )
-                    prepared = context_builder.build(
-                        messages=request.messages,
-                        model=model_name,
-                        session_key=session_key,
-                        tools=norm_tools,
-                        tool_choice=norm_tool_choice,
-                        parallel_tool_calls=request.parallel_tool_calls,
-                        response_format=request.response_format,
-                    )
-
-                    turn_attachments, turn_skipped_markers = _resolve_turn_attachments(prepared)
-                    prepared.prompt = reference_historical_images(prepared.prompt, turn_skipped_markers)
-                    sent_attachments = [att for att in turn_attachments if att["id"] in prepared.prompt]
-                    turn_logical_in_tokens = estimate_tokens(usage_prompt) + estimate_attachment_input_tokens(turn_attachments)
-                    record_context(request, prepared, turn_attachments, turn_skipped_markers)
-                    if resumed_from_archive and principal.is_host:
-                        context_diagnostics["resumed_archived_session"] = True
-                    stream_out_images: list[dict[str, Any]] = []
-                    stream_out_files: list[dict[str, Any]] = []
-                    dispatch_stream = hub.dispatch_stream_on_slot(
-                        slot=slot,
-                        prompt=prepared.prompt,
-                        target_model=target_web_model,
-                        reset_chat=prepared.reset_chat,
-                        suppress_citations=suppress_citations,
-                        request_timeout=cfg.request_timeout_seconds,
-                        attachments=sent_attachments,
-                        output_images=stream_out_images,
-                        output_files=stream_out_files,
-                    )
-                    stream_cleanup.push_async_callback(dispatch_stream.aclose)
-                    async for delta in dispatch_stream:
-                        if (
-                            not handoff_cleanup_triggered
-                            and superseded_compactions
-                            and (slot.last_dispatch_submitted or bool(delta))
-                        ):
-                            handoff_cleanup_triggered = True
-                            schedule_compaction_resets(
-                                superseded_compactions, exclude_slot_key=session_key
-                            )
-                        if not delta:
-                            if time.monotonic() - last_sse_ts >= 12.0:
-                                yield ": keepalive\n\n"
-                                last_sse_ts = time.monotonic()
-                            continue
-                        for safe_piece in processor.feed(delta):
-                            emitted_content.append(safe_piece)
-                            chunk = build_chat_completion_chunk(
-                                request_id=completion_id,
-                                model=raw_model_name,
-                                delta={"content": safe_piece},
-                                created=created_ts,
-                            )
-                            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                            last_sse_ts = time.monotonic()
-
-                    tail_pieces, parsed = processor.finalize()
-                    if not handoff_cleanup_triggered and superseded_compactions:
-                        handoff_cleanup_triggered = True
-                        schedule_compaction_resets(
-                            superseded_compactions, exclude_slot_key=session_key
+                    max_auto_retries = max(0, int(cfg.max_auto_retries))
+                    continuation_mode = False
+                    for auto_retry_idx in range(max_auto_retries + 1):
+                        processor = ToolStreamProcessor(
+                            tools=norm_tools,
+                            tool_choice=norm_tool_choice,
+                            parallel_tool_calls=request.parallel_tool_calls,
+                            response_format=request.response_format,
                         )
-                    record_reply_protocol(parsed, session_key, request)
-                    for raw_piece in tail_pieces:
-                        for safe_piece in split_text_slices(raw_piece):
-                            chunk = build_chat_completion_chunk(
-                                request_id=completion_id,
-                                model=raw_model_name,
-                                delta={"content": safe_piece},
-                                created=created_ts,
-                            )
-                            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                        cont_overlap_trimmed = not continuation_mode
+                        cont_overlap_buf = ""
+                        active_reset_chat = False
+                        try:
+                            if not continuation_mode:
+                                prepared = context_builder.build(
+                                    messages=request.messages,
+                                    model=model_name,
+                                    session_key=session_key,
+                                    verified_session_id=effective_sid if verified_thread_id else None,
+                                    tools=norm_tools,
+                                    tool_choice=norm_tool_choice,
+                                    parallel_tool_calls=request.parallel_tool_calls,
+                                    response_format=request.response_format,
+                                )
+                                turn_attachments, turn_skipped_markers = _resolve_turn_attachments(prepared)
+                                prepared.prompt = reference_historical_images(prepared.prompt, turn_skipped_markers)
+                                sent_attachments = [att for att in turn_attachments if att["id"] in prepared.prompt]
+                                turn_logical_in_tokens = usage_text_tokens + estimate_attachment_input_tokens(turn_attachments)
+                                record_context(request, prepared, turn_attachments, turn_skipped_markers, text_tokens=usage_text_tokens)
+                                if resumed_from_archive and principal.is_host:
+                                    context_diagnostics["resumed_archived_session"] = True
+                                active_prompt = prepared.prompt
+                                active_reset_chat = prepared.reset_chat
+                                active_sent_attachments = sent_attachments
+                                allow_delta_check = prepared.strategy_used == "smart_incremental_delta"
+                            else:
+                                already_prefix = "".join(emitted_content)
+                                tail_anchor = already_prefix[-160:]
+                                active_prompt = (
+                                    "[Seamless Continuation — Previous Reply Cut Off Mid-Stream]\n"
+                                    "Your immediately preceding reply in this chat was interrupted and cut off partway through.\n"
+                                    "The client has ALREADY received everything up to and including this exact ending snippet:\n"
+                                    f"<already_sent_tail>{tail_anchor}</already_sent_tail>\n"
+                                    "Continue writing ONLY the remaining text starting immediately from the very next character after `<already_sent_tail>`.\n"
+                                    "Do NOT repeat any already-sent text, do NOT add any preamble or apology, and complete the response cleanly."
+                                )
+                                active_reset_chat = False
+                                active_sent_attachments = []
+                                allow_delta_check = bool(verified_thread_id and prepared.strategy_used == "smart_incremental_delta")
 
-                    saved_stream_outputs = persist_browser_outputs(
-                        stream_out_images,
-                        stream_out_files,
-                        image_output_dir,
-                        file_store,
-                        pub_base_url,
-                        tenant_id=principal.tenant_id,
-                    )
+                            stream_out_images: list[dict[str, Any]] = []
+                            stream_out_files: list[dict[str, Any]] = []
+                            for delta_attempt in range(2):
+                                expected_vsid = (
+                                    extract_vertex_session_id(
+                                        context_builder.get_session_url(session_key) or slot.tab_url or ""
+                                    )
+                                    if allow_delta_check
+                                    else ""
+                                )
+                                require_existing_history = bool(allow_delta_check)
+                                stream_out_images = []
+                                stream_out_files = []
+                                dispatch_stream = hub.dispatch_stream_on_slot(
+                                    slot=slot,
+                                    prompt=active_prompt,
+                                    target_model=target_web_model,
+                                    reset_chat=active_reset_chat,
+                                    suppress_citations=suppress_citations,
+                                    request_timeout=cfg.request_timeout_seconds,
+                                    attachments=active_sent_attachments,
+                                    output_images=stream_out_images,
+                                    output_files=stream_out_files,
+                                    require_existing_history=require_existing_history,
+                                    expected_session_id=expected_vsid or None,
+                                )
+                                stream_cleanup.push_async_callback(dispatch_stream.aclose)
+                                try:
+                                    async for delta in dispatch_stream:
+                                        if (
+                                            not handoff_cleanup_triggered
+                                            and superseded_compactions
+                                            and (slot.last_dispatch_submitted or bool(delta))
+                                        ):
+                                            handoff_cleanup_triggered = True
+                                            schedule_compaction_resets(
+                                                superseded_compactions, exclude_slot_key=session_key
+                                            )
+                                        if not delta:
+                                            continue
+                                        for safe_piece in processor.feed(delta):
+                                            if not cont_overlap_trimmed:
+                                                cont_overlap_buf += safe_piece
+                                                if len(cont_overlap_buf) < 240:
+                                                    continue
+                                                safe_piece = _trim_continuation_overlap(
+                                                    "".join(emitted_content), cont_overlap_buf
+                                                )
+                                                cont_overlap_buf = ""
+                                                cont_overlap_trimmed = True
+                                                if not safe_piece:
+                                                    continue
+                                            emitted_content.append(safe_piece)
+                                            chunk = build_chat_completion_chunk(
+                                                request_id=completion_id,
+                                                model=raw_model_name,
+                                                delta={"content": safe_piece},
+                                                created=created_ts,
+                                            )
+                                            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                                    break
+                                except BridgeExecutionError as exc:
+                                    if (
+                                        not continuation_mode
+                                        and delta_attempt == 0
+                                        and not emitted_content
+                                        and not slot.last_dispatch_submitted
+                                        and "ERR_EMPTY_SESSION_FOR_DELTA" in str(exc)
+                                    ):
+                                        await dispatch_stream.aclose()
+                                        if verified_thread_id and effective_sid:
+                                            context_builder.evict_slot_to_archive(session_key)
+                                            raise BridgeUnavailableError("原 Gemini 聊天的记录尚未加载，请稍后重试。") from exc
+                                        logger.warning(
+                                            "Slot %s empty history detected before streaming incremental submit; rebuilding packed context",
+                                            session_key,
+                                        )
+                                        resumed_from_archive = False
+                                        context_diagnostics.pop("resumed_archived_session", None)
+                                        if expected_vsid:
+                                            context_builder.mark_slot_evicted_vsid(session_key, expected_vsid)
+                                        context_builder.invalidate_session(session_key)
+                                        prepared = context_builder.build(
+                                            messages=request.messages,
+                                            model=model_name,
+                                            session_key=session_key,
+                                            tools=norm_tools,
+                                            tool_choice=norm_tool_choice,
+                                            parallel_tool_calls=request.parallel_tool_calls,
+                                            response_format=request.response_format,
+                                        )
+                                        turn_attachments, turn_skipped_markers = _resolve_turn_attachments(prepared)
+                                        prepared.prompt = reference_historical_images(prepared.prompt, turn_skipped_markers)
+                                        sent_attachments = [att for att in turn_attachments if att["id"] in prepared.prompt]
+                                        turn_logical_in_tokens = usage_text_tokens + estimate_attachment_input_tokens(turn_attachments)
+                                        record_context(request, prepared, turn_attachments, turn_skipped_markers, text_tokens=usage_text_tokens)
+                                        active_prompt = prepared.prompt
+                                        active_reset_chat = prepared.reset_chat
+                                        active_sent_attachments = sent_attachments
+                                        allow_delta_check = prepared.strategy_used == "smart_incremental_delta"
+                                        continue
+                                    raise
+
+                            tail_pieces, parsed = processor.finalize()
+                            saved_stream_outputs = persist_browser_outputs(
+                                stream_out_images,
+                                stream_out_files,
+                                image_output_dir,
+                                file_store,
+                                pub_base_url,
+                                tenant_id=principal.tenant_id,
+                            )
+                            saved_stream_outputs, stream_img_cnt, stream_vid_cnt = _filter_and_count_outputs(
+                                saved_stream_outputs,
+                                turn_atts=turn_attachments,
+                                has_tool_calls=parsed.has_tool_calls,
+                            )
+                            if (
+                                not continuation_mode
+                                and not parsed.has_tool_calls
+                                and not (parsed.content or "").strip()
+                                and not saved_stream_outputs
+                                and not json_mode_active
+                                and bool("".join(processor._raw_parts).strip())
+                            ):
+                                raise ToolProtocolError("网页端仅返回内部控制标记或空白，未交付有效答复。")
+
+                            if not handoff_cleanup_triggered and superseded_compactions:
+                                handoff_cleanup_triggered = True
+                                schedule_compaction_resets(
+                                    superseded_compactions, exclude_slot_key=session_key
+                                )
+                            record_reply_protocol(parsed, session_key, request)
+                            pending_tail_str = "".join(tail_pieces)
+                            if not cont_overlap_trimmed:
+                                pending_tail_str = _trim_continuation_overlap(
+                                    "".join(emitted_content),
+                                    cont_overlap_buf + pending_tail_str,
+                                )
+                                cont_overlap_buf = ""
+                                cont_overlap_trimmed = True
+                            if pending_tail_str:
+                                for safe_piece in split_text_slices(pending_tail_str):
+                                    emitted_content.append(safe_piece)
+                                    chunk = build_chat_completion_chunk(
+                                        request_id=completion_id,
+                                        model=raw_model_name,
+                                        delta={"content": safe_piece},
+                                        created=created_ts,
+                                    )
+                                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                            if continuation_mode:
+                                merged_text = "".join(emitted_content).strip()
+                                parsed.content = merged_text or (None if parsed.has_tool_calls else "")
+                            break
+                        except (BridgeExecutionError, BridgeTimeoutError, ToolProtocolError, BrowserTaskFailure) as exc:
+                            slot_client = hub._clients.get(slot.client_id)
+                            was_submitted = bool(slot.last_dispatch_submitted)
+                            pre_submit_recoverable = (
+                                not was_submitted
+                                and not emitted_content
+                                and _is_recoverable_pre_submit_bridge_error(exc)
+                            )
+                            can_auto_retry = (
+                                auto_retry_idx < max_auto_retries
+                                and not _is_non_retryable_bridge_error(exc)
+                                and ((was_submitted and bool(slot.tab_ready)) or pre_submit_recoverable)
+                                and bool(slot_client and slot_client.is_alive())
+                            )
+                            if can_auto_retry and not emitted_content:
+                                err_kind = _classify_failed_turn_kind(exc)
+                                preserved = context_builder.record_failed_turn(
+                                    session_key,
+                                    kind=err_kind,
+                                    reason=str(exc),
+                                    submitted=was_submitted,
+                                    tab_reset=bool(slot.last_dispatch_tab_reset),
+                                    verified_session_id=effective_sid if verified_thread_id else None,
+                                    fallback_session_url=slot.tab_url or "",
+                                )
+                                if (
+                                    verified_thread_id
+                                    and not preserved
+                                    and prepared.strategy_used == "smart_incremental_delta"
+                                    and not context_builder.is_poisoned_reset_slot(session_key)
+                                ):
+                                    raise BridgeUnavailableError("原 Gemini 聊天暂时中断，请稍后重试。") from exc
+                                if isinstance(exc, (ToolProtocolError, BrowserTaskFailure)):
+                                    hub.record_reply_error(slot, str(exc))
+                                logger.warning(
+                                    "Auto-retrying browser stream (%d/%d, kind=%s, preserved=%s) on slot=%s: %s",
+                                    auto_retry_idx + 1,
+                                    max_auto_retries,
+                                    err_kind,
+                                    preserved,
+                                    session_key,
+                                    exc,
+                                )
+                                resumed_from_archive = False
+                                slot.last_dispatch_submitted = False
+                                slot.last_dispatch_tab_reset = False
+                                if pre_submit_recoverable:
+                                    await asyncio.sleep(1.0 if "历史会话" in str(exc) else 0.35)
+                                continue
+                            unexpected_tab_wipe = bool(slot.last_dispatch_tab_reset and not active_reset_chat)
+                            if (
+                                can_auto_retry
+                                and emitted_content
+                                and not processor._capturing_tool
+                                and not unexpected_tab_wipe
+                                and isinstance(exc, (BridgeExecutionError, BridgeTimeoutError, IncompleteReplyError))
+                            ):
+                                logger.warning(
+                                    "Auto-continuing interrupted browser stream (%d/%d, emitted_chars=%d) on slot=%s: %s",
+                                    auto_retry_idx + 1,
+                                    max_auto_retries,
+                                    sum(len(p) for p in emitted_content),
+                                    session_key,
+                                    exc,
+                                )
+                                continuation_mode = True
+                                slot.last_dispatch_submitted = False
+                                continue
+                            raise
                     if saved_stream_outputs:
                         if not parsed.has_tool_calls and not json_mode_active:
                             md_links = format_artifacts_markdown(saved_stream_outputs, parsed.content or "")
@@ -2957,6 +3533,14 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                             turn_completed = True
                     if turn_completed:
                         slot_ctx = context_builder.get_slot_context_metrics(session_key) or {}
+                        s_eff_task_type, s_eff_audio_cnt = classify_turn_task(
+                            request_task_type,
+                            is_compaction=is_compaction_req,
+                            images_generated=stream_img_cnt,
+                            videos_generated=stream_vid_cnt,
+                            input_attachments=turn_attachments,
+                            coding_tools_active=coding_tools_mode,
+                        )
                         _record_request_with_tenant(
                             principal,
                             request_id=completion_id,
@@ -2964,12 +3548,13 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
                             prompt_tokens=turn_logical_in_tokens,
                             completion_tokens=estimate_tokens(completion_usage_str),
                             browser_active_model=effective_slot_model,
-                            task_type=request_task_type,
+                            task_type=s_eff_task_type,
                             strategy=prepared.strategy_used,
                             cached_tokens=reused_toks,
                             delta_prompt_tokens=max(0, turn_logical_in_tokens - reused_toks),
-                            images_generated=sum(1 for a in (saved_stream_outputs or []) if a.get("category") == "image"),
-                            videos_generated=sum(1 for a in (saved_stream_outputs or []) if a.get("category") == "video"),
+                            images_generated=stream_img_cnt,
+                            videos_generated=stream_vid_cnt,
+                            audio_requests=s_eff_audio_cnt,
                             slot_key=session_key,
                             tab_id=slot.tab_id,
                             session_id=effective_sid or explicit_session_id,
@@ -2984,6 +3569,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             except (BridgeUnavailableError, BridgeTimeoutError, BridgeExecutionError, ToolProtocolError, BrowserTaskFailure) as exc:
                 distribution.record_usage(principal, error=True)
                 usage_ledger.record_failed_request(
+                    client=_client_var.get(),
                     request_id=completion_id, requested_model=model_name, task_type=request_task_type,
                     tenant_id=principal.tenant_id, tenant_name=t_label_for_err, client_ip=principal.client_ip,
                     session_id=clean_visible_sid, prompt_preview=prompt_preview_text,
@@ -3033,7 +3619,7 @@ def create_app(settings: Optional[BridgeSettings] = None) -> FastAPI:
             sse_headers["X-Bridge-Session-Id"] = client_visible_sid
 
         return ClosingStreamingResponse(
-            with_keepalive(browser_sse()),
+            client_stream(browser_sse(), raw_model_name),
             media_type="text/event-stream",
             headers=sse_headers,
             on_close=close_browser_stream,
@@ -3059,7 +3645,7 @@ if __name__ == "__main__":
 
     runtime_cfg = BridgeSettings.from_env()
     uvicorn.run(
-        create_app(runtime_cfg),
+        create_app(runtime_cfg, startup_browser_grace_seconds=15.0),
         host=runtime_cfg.host,
         port=runtime_cfg.port,
         ws_max_size=16 * 1024 * 1024,

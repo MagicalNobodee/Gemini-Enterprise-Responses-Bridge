@@ -21,10 +21,13 @@
   let hiddenKeepaliveTimer = null;
   let disposed = false;
   let indicatorUi = null;
+  let standbySilenced = false;
+  const myExtensionId = String(chrome.runtime?.id || "");
 
   function initTakeoverIndicator() {
     if (
       disposed ||
+      standbySilenced ||
       typeof document === "undefined" ||
       typeof document.createElement !== "function"
     ) {
@@ -44,6 +47,9 @@
     const host = document.createElement("div");
     host.id = "geb-takeover-indicator-host";
     host.setAttribute("data-geb-ui", "1");
+    if (myExtensionId) {
+      host.setAttribute("data-geb-ext-id", myExtensionId);
+    }
     host.style.cssText =
       "position:fixed;right:18px;bottom:18px;z-index:2147483640;pointer-events:none;margin:0;padding:0;border:0;background:transparent;";
 
@@ -198,6 +204,7 @@
   }
 
   function renderTakeoverState(state) {
+    if (standbySilenced) return;
     if (!indicatorUi) {
       indicatorUi = initTakeoverIndicator();
     }
@@ -248,6 +255,7 @@
   async function refreshMyTakeoverState() {
     if (
       disposed ||
+      standbySilenced ||
       !chrome.runtime?.id ||
       typeof document === "undefined" ||
       typeof document.createElement !== "function"
@@ -256,10 +264,38 @@
     }
     try {
       const res = await chrome.runtime.sendMessage({ type: "GEB_GET_MY_TAKEOVER_STATE" });
+      if (res && res.duplicateStandby) {
+        standbySilenced = true;
+        removeOwnTakeoverIndicator();
+        return;
+      }
       if (res && res.ok && res.state) {
         renderTakeoverState(res.state);
       }
     } catch (_) {}
+  }
+
+  function removeOwnTakeoverIndicator() {
+    if (indicatorUi && indicatorUi.host && typeof indicatorUi.host.remove === "function") {
+      try {
+        const curOwner = indicatorUi.host.getAttribute?.("data-geb-ext-id") || "";
+        if (!curOwner || !myExtensionId || curOwner === myExtensionId) {
+          indicatorUi.host.remove();
+        }
+      } catch (_) {}
+      indicatorUi = null;
+    }
+    if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+      try {
+        const domHost = document.getElementById("geb-takeover-indicator-host");
+        if (domHost) {
+          const domOwner = domHost.getAttribute?.("data-geb-ext-id") || "";
+          if (myExtensionId && domOwner === myExtensionId && typeof domHost.remove === "function") {
+            domHost.remove();
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   // Guarded Trusted Types policy for ISOLATED world
@@ -307,6 +343,18 @@
   const promptReassembly = new ReassemblyBuffer();
   const replyReassembly = new ReassemblyBuffer();
   const attachmentReassembly = new ReassemblyBuffer();
+  let lastManualEdit = 0;
+  const editEvents = ["keydown", "paste", "cut", "drop", "compositionstart"];
+  function noteManualEdit(event) {
+    if (event.isTrusted) lastManualEdit = Date.now();
+  }
+  for (const name of editEvents) document.addEventListener(name, noteManualEdit, true);
+
+  function canProbeIdle() {
+    return !disposed && document.hidden && Date.now() - lastManualEdit >= 600000 &&
+      !msgQueue.length && !pendingRpcCalls.size &&
+      !promptReassembly._store.size && !attachmentReassembly._store.size && !replyReassembly._store.size;
+  }
 
   function unwrapInlineToolChunks(text) {
     if (!text || !text.includes("[TOOL_CHUNK:")) return text;
@@ -373,6 +421,8 @@
           video_generation: Boolean(message.video_generation),
           target_model: message.target_model || null,
           reset_chat: Boolean(message.reset_chat),
+          require_existing_history: Boolean(message.require_existing_history),
+          expected_session_id: message.expected_session_id || "",
           timeout_ms: message.timeout_ms || 600000
         });
       } else {
@@ -385,6 +435,8 @@
           video_generation: Boolean(message.video_generation),
           target_model: message.target_model || null,
           reset_chat: Boolean(message.reset_chat),
+          require_existing_history: Boolean(message.require_existing_history),
+          expected_session_id: message.expected_session_id || "",
           timeout_ms: message.timeout_ms || 600000
         });
       }
@@ -674,6 +726,27 @@
   window.addEventListener("message", onWindowMessage);
   document.addEventListener("visibilitychange", updateVisibilityKeepalive);
 
+  async function probeMainDriverVersion(timeoutMs = 1800) {
+    const pingBudget = Math.max(300, Math.min(Number(timeoutMs) || 1800, 1200));
+    try {
+      const ping = await callMainAsync("ping", {}, pingBudget);
+      if (ping && typeof ping.driverVersion === "string" && ping.driverVersion) {
+        mainReady = true;
+        mainDriverVersion = ping.driverVersion;
+        return mainDriverVersion;
+      }
+    } catch (_) {}
+    try {
+      const diag = await callMainAsync("diagnose", {}, Math.max(400, Math.min(Number(timeoutMs) || 1800, 1200)));
+      if (diag && typeof diag.driverVersion === "string" && diag.driverVersion) {
+        mainReady = true;
+        mainDriverVersion = diag.driverVersion;
+        return mainDriverVersion;
+      }
+    } catch (_) {}
+    return mainDriverVersion;
+  }
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (disposed) return false;
     (async () => {
@@ -715,13 +788,10 @@
       }
 
       if (msgType === "GEB_GET_VISIBILITY") {
-        if (!mainDriverVersion) {
-          try {
-            const diag = await callMainAsync("diagnose", {}, 600);
-            if (diag && typeof diag.driverVersion === "string" && diag.driverVersion) {
-              mainDriverVersion = diag.driverVersion;
-            }
-          } catch (_) {}
+        const expectedVersion =
+          typeof message.expectedDriverVersion === "string" ? message.expectedDriverVersion : "";
+        if (!mainDriverVersion || (expectedVersion && mainDriverVersion !== expectedVersion)) {
+          await probeMainDriverVersion(1800);
         }
         sendResponse({
           ok: true,
@@ -737,14 +807,34 @@
         if (queuedIndex !== -1) {
           msgQueue.splice(queuedIndex, 1);
         }
+        if (mainReady) {
+          try {
+            const res = await callMainAsync(
+              "cancel_request",
+              { request_id: message.request_id, wait_ms: message.wait_ms || 3500 },
+              4200
+            );
+            sendResponse({ cancelled: true, ...(res || {}) });
+            return;
+          } catch (_) {}
+        }
         postToMain("cancel_request", { request_id: message.request_id });
-        sendResponse({ cancelled: true });
+        sendResponse({ cancelled: true, fallback: true });
+        return;
+      }
+
+      if (msgType === "GEB_IDLE_SAFE") {
+        let result;
+        try {
+          if (canProbeIdle()) result = await callMainAsync("idle_safe", {}, 1800);
+        } catch (_) {}
+        sendResponse(result?.safe === true && canProbeIdle() ? result : { safe: false });
         return;
       }
 
       if (msgType === "GEB_DIAGNOSE_PAGE") {
         try {
-          const result = await callMainAsync("diagnose", {}, 6000);
+          const result = await callMainAsync("diagnose", { readinessOnly: message.readinessOnly === true }, 6000);
           sendResponse(result);
         } catch (err) {
           sendResponse({ ok: false, error: err.message });
@@ -779,6 +869,15 @@
       if (msgType === "GEB_TAB_TAKEOVER_STATE") {
         if (message.state) {
           renderTakeoverState(message.state);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msgType === "GEB_REMOVE_TAKEOVER_INDICATOR") {
+        if (!message.extension_id || !myExtensionId || message.extension_id === myExtensionId) {
+          standbySilenced = true;
+          removeOwnTakeoverIndicator();
         }
         sendResponse({ ok: true });
         return;
@@ -829,14 +928,10 @@
 
   globalThis.__GEB_ISOLATED_CLEANUP__ = () => {
     disposed = true;
-    if (indicatorUi && indicatorUi.host && typeof indicatorUi.host.remove === "function") {
-      try {
-        indicatorUi.host.remove();
-      } catch (_) {}
-      indicatorUi = null;
-    }
+    removeOwnTakeoverIndicator();
     window.removeEventListener("message", onWindowMessage);
     document.removeEventListener("visibilitychange", updateVisibilityKeepalive);
+    for (const name of editEvents) document.removeEventListener(name, noteManualEdit, true);
     clearInterval(heartbeatTimer);
     if (hiddenKeepaliveTimer !== null) {
       clearInterval(hiddenKeepaliveTimer);
@@ -859,13 +954,11 @@
   };
 
   // Probe MAIN driver readiness immediately & sync config + visibility state
-  callMainAsync("diagnose", {}, 1500)
-    .then((diag) => {
-      mainReady = true;
-      if (diag && typeof diag.driverVersion === "string" && diag.driverVersion) {
-        mainDriverVersion = diag.driverVersion;
+  probeMainDriverVersion(1800)
+    .then(() => {
+      if (mainReady) {
+        flushQueuedPrompts();
       }
-      flushQueuedPrompts();
     })
     .catch(() => {});
   void syncDriverConfigFromStorage();

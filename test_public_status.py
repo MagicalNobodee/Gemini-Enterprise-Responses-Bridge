@@ -166,8 +166,14 @@ def test_public_ping_online_offline_and_zero_privacy_leak(tmp_path: Path) -> Non
         assert list(monitors.keys()) == [
             "gemini-4-carbon",
             "gemini-4-argon",
+            "gemini-4-helium",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
             "gemini-3.1-pro",
             "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash",
+            "gemini-2.5-pro",
         ]
         assert "gemini-enterprise-web" not in monitors
         assert monitors["gemini-4-carbon"]["is_primary"] is True

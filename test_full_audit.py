@@ -210,12 +210,54 @@ def test_failed_turn_invalidates_incremental_page_history(stream):
         assert 'first question' in commands[-1]['prompt'], 'second consecutive failure must reconstruct history in a clean chat'
 
 
-def test_buffered_tool_stream_keeps_client_alive(monkeypatch):
+@pytest.mark.parametrize("mode", ["chat", "compaction", "gcloud"])
+def test_chat_idle_frames_follow_wire_protocol(monkeypatch, mode):
     from fastapi.testclient import TestClient
     from config import BridgeSettings
     from server import create_app
     from streaming_utils import with_keepalive
-    monkeypatch.setattr('server.with_keepalive', lambda s: with_keepalive(s, interval=.01))
+    monkeypatch.setattr('server.with_keepalive', lambda s, **kw: with_keepalive(s, interval=.01, **kw))
+    app = create_app(BridgeSettings(auto_export_extension=False, auto_spawn_tabs=False,
+                                    backend_mode='gcloud' if mode == 'gcloud' else 'browser'))
+    hub = app.state.hub
+    hub.register_http_client('idle-test', tab_id=1)
+    hub._sync_client_tabs('idle-test', [{'tab_id':1, 'ready':True}])
+    calls = []
+    async def dispatch(*args, **kwargs):
+        calls.append(1)
+        for _ in range(6):
+            await asyncio.sleep(.006)
+            yield ''
+        yield 'verified'
+    hub.dispatch_stream_on_slot = dispatch
+    monkeypatch.setattr(app.state.gcloud, 'is_configured', lambda: True)
+    monkeypatch.setattr(app.state.gcloud, 'stream_chat', dispatch)
+    prompt = 'You are performing a context checkpoint compaction' if mode == 'compaction' else 'test'
+    with TestClient(app) as client:
+        result = client.post('/v1/chat/completions', json={
+            'messages': [{'role':'user', 'content':prompt}], 'stream':True,
+            'stream_options':{'include_usage':True}})
+    assert result.status_code == 200 and len(calls) == 1
+    lines = [s for s in result.text.splitlines() if s]
+    assert lines[-1] == 'data: [DONE]'
+    assert all(s.startswith('data: ') for s in lines)
+    chunks = [json.loads(s[6:]) for s in lines[:-1]]
+    assert len({(c['id'], c['created'], c['model']) for c in chunks}) == 1
+    assert chunks[-1]['choices'] == [] and 'usage' in chunks[-1]
+    choices = [c['choices'][0] for c in chunks[:-1]]
+    assert choices[0]['delta']['role'] == 'assistant'
+    assert choices[1]['delta'] == {'content':''}
+    assert ''.join(c['delta'].get('content', '') for c in choices) == 'verified'
+    assert [c['finish_reason'] for c in choices if c['finish_reason']] == ['stop']
+
+
+@pytest.mark.parametrize("endpoint", ["chat/completions", "responses"])
+def test_buffered_tool_stream_keeps_client_alive(monkeypatch, endpoint):
+    from fastapi.testclient import TestClient
+    from config import BridgeSettings
+    from server import create_app
+    from streaming_utils import with_keepalive
+    monkeypatch.setattr('server.with_keepalive', lambda s, **kw: with_keepalive(s, interval=.01, **kw))
     app = create_app(BridgeSettings(auto_export_extension=False, auto_spawn_tabs=False))
     hub = app.state.hub
     hub.register_http_client('heartbeat-test', tab_id=1)
@@ -227,6 +269,23 @@ def test_buffered_tool_stream_keeps_client_alive(monkeypatch):
             await asyncio.sleep(.025)
     hub.dispatch_stream_on_slot = dispatch
     with TestClient(app) as client:
+        if endpoint == "chat/completions":
+            result = client.post('/v1/chat/completions', json={
+                'messages': [{'role': 'user', 'content': 'large tool'}],
+                'stream': True, 'tools': TOOLS})
+            lines = [s[6:] for s in result.text.splitlines() if s.startswith('data: ')]
+            assert lines[-1] == '[DONE]'
+            chunks = [json.loads(s) for s in lines[:-1]]
+            assert len({c['id'] for c in chunks}) == 1
+            choices = [c['choices'][0] for c in chunks]
+            assert choices[-1]['finish_reason'] == 'tool_calls'
+            assert all(c['finish_reason'] is None for c in choices[:-1])
+            deltas = [c['delta'] for c in choices]
+            assert deltas[1:3] == [{'content': ''}] * 2
+            assert not any(d.get('content') for d in deltas)
+            args = ''.join(t['function']['arguments'] for d in deltas for t in d.get('tool_calls', []))
+            assert json.loads(args) == {'cmd': 'x' * 3000}
+            return
         result = client.post('/v1/responses', json={'input':'large tool', 'stream':True,
             'tools':[{'type':'function','name':'functions.exec_command','parameters':{'type':'object'}}]})
         events = packets(result.text)

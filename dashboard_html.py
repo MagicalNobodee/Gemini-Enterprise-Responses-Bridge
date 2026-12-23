@@ -1425,6 +1425,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       border-radius: 999px;
       border: 1px solid var(--border);
     }
+    .timezone-switch {
+      margin-right: 4px;
+    }
     .cur-btn {
       border: none;
       background: transparent;
@@ -1437,6 +1440,112 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       cursor: pointer;
     }
     .cur-btn.active { background: #ffffff; color: var(--primary); box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08); }
+
+    .chart-view-switch {
+      display: inline-flex;
+      background: var(--surface-muted);
+      padding: 2px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .chart-mode-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 0.76rem;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .chart-mode-btn.active { background: #ffffff; color: var(--text); box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06); }
+
+    .matrix-stage {
+      flex: 1;
+      min-height: 142px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 4px 0;
+    }
+    .matrix-grid-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-width: 100%;
+      overflow-x: auto;
+      padding-bottom: 4px;
+    }
+    .matrix-row-container {
+      display: flex;
+      gap: 4px;
+    }
+    .matrix-labels {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      font-size: 0.68rem;
+      color: var(--muted);
+      width: 24px;
+      padding-right: 4px;
+      text-align: right;
+      height: 108px;
+      user-select: none;
+    }
+    .matrix-grid {
+      display: grid;
+      grid-template-rows: repeat(7, 12px);
+      grid-auto-flow: column;
+      grid-auto-columns: 12px;
+      gap: 3px;
+      height: 108px;
+    }
+    .matrix-cell {
+      width: 12px;
+      height: 12px;
+      border-radius: 2px;
+      background: #ebedf0;
+      cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.15s ease;
+      box-sizing: border-box;
+    }
+    .matrix-cell:hover {
+      transform: scale(1.15);
+      z-index: 10;
+    }
+    .matrix-cell.level-0 { background: #ebedf0; }
+    .matrix-cell.level-1 { background: #9be9a8; }
+    .matrix-cell.level-2 { background: #40c463; }
+    .matrix-cell.level-3 { background: #30a14e; }
+    .matrix-cell.level-4 { background: #216e39; }
+    .matrix-cell.selected {
+      outline: 2px solid var(--primary);
+      outline-offset: 1px;
+      box-shadow: 0 0 4px rgba(37, 99, 235, 0.4);
+    }
+    .matrix-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      width: 100%;
+      font-size: 0.72rem;
+      color: var(--muted);
+      padding: 0 8px;
+    }
+    .matrix-legend {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .matrix-legend .matrix-cell {
+      width: 10px;
+      height: 10px;
+      cursor: default;
+    }
+    .matrix-legend .matrix-cell:hover { transform: none; }
 
     .period-bar {
       display: flex;
@@ -1599,13 +1708,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     .bar-val { font-size: 0.71rem; font-weight: 650; color: var(--text-sub); white-space: nowrap; min-height: 15px; }
     .bar-col:hover .bar-stack { transform: translateY(-2px); }
-    .bar-col.selected .bar-lbl { color: var(--primary); font-weight: 700; }
+    .bar-col.selected .bar-stack {
+      background: #dbeafe;
+      box-shadow: 0 0 0 2px white, 0 0 0 4px var(--primary);
+    }
+    .bar-col.selected .bar-val { color: var(--primary); }
+    .bar-col.selected .bar-lbl {
+      color: white;
+      background: var(--primary);
+      box-shadow: 0 0 0 2px var(--primary);
+      border-radius: 5px;
+      font-weight: 700;
+    }
+    .bars-stage:has(.selected) .bar-col:not(.selected) .bar-seg-actual { opacity: 0.55; }
     .bar-seg-actual { background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%); width: 100%; border-radius: 6px 6px 2px 2px; transition: height 0.25s ease; }
     .bar-lbl { font-size: 0.73rem; color: var(--muted); white-space: nowrap; }
 
     .task-ratio-bar { width: 100%; height: 12px; border-radius: 999px; background: #e6edf7; overflow: hidden; display: flex; gap: 2px; }
     .task-list { display: flex; flex-direction: column; gap: 8px; }
-    .task-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.82rem; }
+    .task-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; font-size: 0.82rem; }
     .task-row-left { display: flex; align-items: center; gap: 7px; color: var(--text-sub); font-weight: 600; }
     .task-row-right { color: var(--muted); font-size: 0.79rem; }
 
@@ -2415,13 +2536,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <button type="button" class="period-tab active" data-period="all">全部累计</button>
               </div>
               <div class="date-picker-wrap">
-                <select id="ledgerTenantSelect" class="clean-select" style="height:30px;padding:0 10px;font-size:0.79rem;min-width:170px;" aria-label="按 API 密钥筛选统计">
-                  <option value="all">全部汇总（本机 + 所有外部密钥）</option>
-                  <option value="host">本机直连</option>
-                </select>
-                <input type="date" id="datePickerInput" class="date-input" aria-label="按日期查看统计" />
-                <select id="dayFilterSelect" hidden></select>
                 <span class="chip" id="activePeriodTag">全部累计</span>
+                <div class="currency-switch timezone-switch" id="timezoneSwitch" title="切换统计时区">
+                  <button type="button" class="cur-btn active" data-tz="Asia/Shanghai">🇨🇳 中国时间</button>
+                  <button type="button" class="cur-btn" data-tz="America/Los_Angeles">🇺🇸 加州时间</button>
+                </div>
                 <div class="currency-switch" id="currencySwitch" title="切换显示币种">
                   <button type="button" class="cur-btn active" data-cur="CNY">¥ 人民币</button>
                   <button type="button" class="cur-btn" data-cur="USD">$ 美元</button>
@@ -2446,7 +2565,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <div class="stat-icon-box blue" aria-hidden="true">⚡</div>
               </div>
               <div class="stat-big" id="ledgerCallsMain">0 次</div>
-              <div class="stat-sub" id="ledgerCallsSub">Codex 0 / 对话 0 / 整理 0</div>
+              <div class="stat-sub" id="ledgerCallsSub">Responses 0 / Chat 0 / 整理 0</div>
             </div>
 
             <div class="stat-tile">
@@ -2471,21 +2590,30 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div class="charts-grid">
             <div class="chart-box">
               <div class="chart-title-row">
-                <span>每日花费趋势（点击柱子可筛选当天）</span>
-                <div class="chart-legend">
-                  <span><i class="leg-dot" style="background:#2563eb;"></i>等效折算花费（非 Google 实际扣费）</span>
+                <span>每日花费趋势（点击可筛选当天）</span>
+                <div style="display:flex;align-items:center;gap:12px;">
+                  <div class="chart-view-switch" id="dailyChartModeSwitch" title="切换图表显示模式">
+                    <button type="button" class="chart-mode-btn active" data-mode="bars">📊 柱状图</button>
+                    <button type="button" class="chart-mode-btn" data-mode="matrix">🟩 矩阵图</button>
+                  </div>
                 </div>
               </div>
               <div class="bars-stage" id="dailyBarsStage"></div>
+              <div class="matrix-stage" id="dailyMatrixStage" hidden></div>
             </div>
 
             <div class="chart-box">
               <div class="chart-title-row">
-                <span>用途分布占比</span>
-                <span class="muted" style="font-size:0.75rem;" id="ledgerRateBadge">Carbon 参考价</span>
+                <span>调用次数占比</span>
+                <div class="chart-view-switch" id="ledgerBreakdownSwitch" role="group" aria-label="调用分类">
+                  <button type="button" class="chart-mode-btn active" data-mode="client" aria-pressed="true">按客户端</button>
+                  <button type="button" class="chart-mode-btn" data-mode="task" aria-pressed="false">按类型</button>
+                </div>
               </div>
               <div class="task-ratio-bar" id="taskRatioBar"></div>
               <div class="task-list" id="taskBreakdownList"></div>
+              <span class="muted" style="font-size:0.75rem" id="ledgerUnknownNote" hidden>部分历史记录或请求缺少客户端标识，已计入「未识别」。</span>
+              <span class="muted" style="font-size:0.75rem;margin-top:auto" id="ledgerRateBadge">Carbon 参考价</span>
             </div>
           </div>
 
@@ -2568,7 +2696,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <thead>
                     <tr>
                       <th>时间</th>
-                      <th>用途</th>
+                      <th>客户端 · 调用类型</th>
                       <th>模型 · 工作席位</th>
                       <th>对话方式</th>
                       <th>总计（输入 / 输出 / 缓存）</th>
@@ -2604,8 +2732,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <select id="modelSelect" class="clean-select" aria-label="选择测试模型">
                   <option value="gemini-4-carbon" selected>Carbon（默认主力）</option>
                   <option value="gemini-4-argon">Argon（高阶推理）</option>
+                  <option value="gemini-4-helium">Gemini Helium</option>
+                  <option value="gemini-4-neon">Gemini Neon</option>
+                  <option value="gemini-4-hydrogen">Gemini Hydrogen</option>
                   <option value="gemini-3.1-pro">Gemini 3.1 Pro</option>
                   <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
+                  <option value="gemini-3.7-flash">Gemini 3.7 Flash</option>
+                  <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
+                  <option value="gemini-2.5-pro">Gemini 2.5 Pro</option>
                 </select>
                 <button type="button" class="btn primary" id="quickProbeBtn">⚡ 一键快速体检</button>
               </div>
@@ -2700,7 +2834,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="copy-row">
         <div class="copy-meta">
           <div class="copy-label">其他可选模型</div>
-          <div class="copy-val" id="copyOtherModels">gemini-4-argon, gemini-3.1-pro, gemini-3.8-flash</div>
+          <div class="copy-val" id="copyOtherModels">gemini-4-argon, gemini-4-helium, gemini-4-neon, gemini-4-hydrogen, gemini-3.1-pro, gemini-3.8-flash, gemini-3.7-flash, gemini-3.5-flash, gemini-2.5-pro</div>
         </div>
         <button type="button" class="btn sm soft" data-copy-target="copyOtherModels">复制</button>
       </div>
@@ -2857,9 +2991,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       let selectedPeriod = 'all';
       let selectedTenant = 'all';
       let selectedCurrency = 'CNY';
+      let selectedTimezone = 'Asia/Shanghai';
+      let dailyChartMode = 'bars';
       try {
         const savedCur = localStorage.getItem('geb_currency');
         if (savedCur === 'USD' || savedCur === 'CNY') selectedCurrency = savedCur;
+      } catch (_) {}
+      try {
+        const savedTz = localStorage.getItem('geb_timezone');
+        if (savedTz === 'America/Los_Angeles' || savedTz === 'Asia/Shanghai') selectedTimezone = savedTz;
+      } catch (_) {}
+      try {
+        const savedMode = localStorage.getItem('geb_daily_mode');
+        if (savedMode === 'bars' || savedMode === 'matrix') dailyChartMode = savedMode;
       } catch (_) {}
 
       let sessionsPage = 1;
@@ -3033,9 +3177,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
 
       const PERIOD_LABELS = { today: '今日', yesterday: '昨日', '7d': '近 7 天', '30d': '近 30 天', session: '本次启动', all: '全部累计' };
+      const CLIENT_META = {
+        codex: { label: 'Codex', color: '#2563eb' },
+        raccoon: { label: '商汤小浣熊', color: '#10b981' },
+        trae: { label: 'Trae', color: '#8b5cf6' },
+        dashboard: { label: '网关控制台', color: '#f59e0b' },
+        unknown: { label: '未识别', color: '#94a3b8' }
+      };
+      function ledgerClientKey(key) {
+        return Object.prototype.hasOwnProperty.call(CLIENT_META, key) ? key : 'unknown';
+      }
       const TASK_META = {
-        responses: { label: 'Codex 编程', color: '#2563eb' },
-        chat: { label: '日常对话', color: '#10b981' },
+        responses: { label: 'Responses 接口', color: '#2563eb' },
+        chat: { label: 'Chat 接口', color: '#10b981' },
         compaction: { label: '自动整理记忆', color: '#f59e0b' },
         image_gen: { label: '生成图片', color: '#8b5cf6' },
         image_edit: { label: '修改图片', color: '#ec4899' },
@@ -3050,6 +3204,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
       syncCurrencyButtons();
 
+      function syncTimezoneButtons() {
+        document.querySelectorAll('#timezoneSwitch .cur-btn').forEach(function (btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-tz') === selectedTimezone);
+        });
+      }
+      syncTimezoneButtons();
+
+      function syncDailyChartModeButtons() {
+        document.querySelectorAll('#dailyChartModeSwitch .chart-mode-btn').forEach(function (btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-mode') === dailyChartMode);
+        });
+        const bars = document.getElementById('dailyBarsStage');
+        const matrix = document.getElementById('dailyMatrixStage');
+        if (bars) bars.hidden = (dailyChartMode !== 'bars');
+        if (matrix) matrix.hidden = (dailyChartMode !== 'matrix');
+      }
+      syncDailyChartModeButtons();
+
       document.getElementById('currencySwitch').addEventListener('click', function (ev) {
         ev.stopPropagation();
         const btn = ev.target && ev.target.closest('.cur-btn');
@@ -3059,6 +3231,42 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         selectedCurrency = cur;
         try { localStorage.setItem('geb_currency', cur); } catch (_) {}
         syncCurrencyButtons();
+        if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
+      });
+
+      document.getElementById('timezoneSwitch').addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        const btn = ev.target && ev.target.closest('.cur-btn');
+        if (!btn) return;
+        const tz = btn.getAttribute('data-tz');
+        if (!tz) return;
+        selectedTimezone = tz;
+        try { localStorage.setItem('geb_timezone', tz); } catch (_) {}
+        syncTimezoneButtons();
+        if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
+      });
+
+      let breakdownMode = 'client';
+      document.getElementById('ledgerBreakdownSwitch').addEventListener('click', function (ev) {
+        const btn = ev.target.closest('.chart-mode-btn');
+        if (!btn) return;
+        breakdownMode = btn.dataset.mode;
+        ev.currentTarget.querySelectorAll('button').forEach(function (item) {
+          item.classList.toggle('active', item === btn);
+          item.setAttribute('aria-pressed', String(item === btn));
+        });
+        if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
+      });
+
+      document.getElementById('dailyChartModeSwitch').addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        const btn = ev.target && ev.target.closest('.chart-mode-btn');
+        if (!btn) return;
+        const mode = btn.getAttribute('data-mode');
+        if (!mode) return;
+        dailyChartMode = mode;
+        try { localStorage.setItem('geb_daily_mode', mode); } catch (_) {}
+        syncDailyChartModeButtons();
         if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
       });
 
@@ -3086,6 +3294,188 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         return { input: input, output: output, cached: cached, total: total };
       }
 
+      function getLocalDateStr(ts, timezone) {
+        const date = new Date(ts * 1000);
+        try {
+          const dtf = new Intl.DateTimeFormat('en-US', {
+            timeZone: timezone,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit'
+          });
+          const parts = dtf.formatToParts(date);
+          const hash = {};
+          parts.forEach(function (p) { hash[p.type] = p.value; });
+          return hash.year + '-' + hash.month + '-' + hash.day;
+        } catch (e) {
+          const offset = timezone === 'Asia/Shanghai' ? 8 : -8;
+          const localTime = new Date(date.getTime() + offset * 3600 * 1000);
+          return localTime.getUTCFullYear() + '-' +
+                 String(localTime.getUTCMonth() + 1).padStart(2, '0') + '-' +
+                 String(localTime.getUTCDate()).padStart(2, '0');
+        }
+      }
+
+      function emptyBucketObj() {
+        return {
+          requests: 0, prompt_tokens: 0, cached_tokens: 0, delta_prompt_tokens: 0,
+          completion_tokens: 0, total_tokens: 0, images_generated: 0,
+          videos_generated: 0, audio_requests: 0, compactions: 0,
+          equivalent_cost_usd: 0, cached_equivalent_cost_usd: 0
+        };
+      }
+      function emptyAggregateObj() {
+        return {
+          summary: emptyBucketObj(),
+          by_model: {},
+          by_task: {},
+          by_client: {},
+          by_tenant: {},
+          errors: 0
+        };
+      }
+      function emptyTenantObj(name) {
+        const obj = emptyAggregateObj();
+        obj.tenant_name = name;
+        return obj;
+      }
+      function mergeBucket(dst, src) {
+        Object.keys(dst).forEach(function (k) {
+          if (typeof dst[k] === 'number') dst[k] += (src[k] || 0);
+        });
+      }
+
+      function adaptUsageForTimezone(usage, tz) {
+        if (!usage) return null;
+        if (tz === 'Asia/Shanghai' && usage.timezone === 'Asia/Shanghai') {
+          return usage;
+        }
+        const adapted = JSON.parse(JSON.stringify(usage));
+        adapted.timezone = tz;
+
+        const nowTs = Math.floor(Date.now() / 1000);
+        const tDateStr = getLocalDateStr(nowTs, tz);
+        adapted.today_date = tDateStr;
+
+        const yesterdayMs = (Date.now() - 86400000);
+        const yDateStr = getLocalDateStr(Math.floor(yesterdayMs / 1000), tz);
+        adapted.yesterday_date = yDateStr;
+
+        const recent = adapted.recent_requests || [];
+        recent.forEach(function (r) {
+          if (r.ts) {
+            r.day = getLocalDateStr(r.ts, tz);
+          }
+        });
+
+        const periods = {
+          all: emptyAggregateObj(),
+          today: emptyAggregateObj(),
+          yesterday: emptyAggregateObj(),
+          '7d': emptyAggregateObj(),
+          '30d': emptyAggregateObj(),
+          session: emptyAggregateObj()
+        };
+
+        const daily = {};
+        const cutoff7d = new Date(Date.parse(tDateStr + 'T00:00:00Z') - 6 * 86400000).toISOString().slice(0, 10);
+        const cutoff30d = new Date(Date.parse(tDateStr + 'T00:00:00Z') - 29 * 86400000).toISOString().slice(0, 10);
+        const sessionStartTs = adapted.started_at || nowTs;
+
+        recent.forEach(function (r) {
+          const rDay = r.day;
+          const tid = r.tenant_id || 'host';
+          const tname = r.tenant_name || '本机直连';
+          const model = r.model || 'gemini-4-carbon';
+          const dName = r.display_name || 'Carbon';
+          const task = r.task_type || 'chat';
+          const client = ledgerClientKey(r.client);
+          const clientInferred = Boolean(r.client_inferred) && client !== 'unknown';
+          const isErr = r.status !== 'ok';
+
+          const parts = resolveTokenParts(r);
+          const costUsd = Number(r.cached_equivalent_cost_usd || 0);
+          const entry = {
+            requests: 1,
+            prompt_tokens: parts.input,
+            cached_tokens: parts.cached,
+            delta_prompt_tokens: parts.input,
+            completion_tokens: parts.output,
+            total_tokens: parts.total,
+            images_generated: Number(r.images_generated || 0),
+            videos_generated: Number(r.videos_generated || 0),
+            audio_requests: Number(r.audio_requests || 0),
+            compactions: Number(r.compactions || 0),
+            equivalent_cost_usd: Number(r.equivalent_cost_usd || costUsd),
+            cached_equivalent_cost_usd: costUsd
+          };
+
+          function mergeInto(target, item, isError) {
+            if (isError) {
+              target.errors += 1;
+              return;
+            }
+            mergeBucket(target.summary, item);
+
+            const bm = target.by_model;
+            const mBucket = bm[model] || emptyBucketObj();
+            mBucket.display_name = dName;
+            mergeBucket(mBucket, item);
+            bm[model] = mBucket;
+
+            const bt = target.by_task;
+            const tBucket = bt[task] || emptyBucketObj();
+            mergeBucket(tBucket, item);
+            bt[task] = tBucket;
+            const bc = target.by_client;
+            if (!bc[client]) bc[client] = Object.assign(emptyBucketObj(), { inferred_requests: 0 });
+            mergeBucket(bc[client], item);
+            if (clientInferred) bc[client].inferred_requests = Number(bc[client].inferred_requests || 0) + 1;
+          }
+          function mergeGroup(group) {
+            if (!group.by_tenant[tid]) group.by_tenant[tid] = emptyTenantObj(tname);
+            mergeInto(group, entry, isErr);
+            mergeInto(group.by_tenant[tid], entry, isErr);
+          }
+
+          if (!adapted.periods?.all) mergeGroup(periods.all);
+          if (rDay === tDateStr) mergeGroup(periods.today);
+          if (rDay === yDateStr) mergeGroup(periods.yesterday);
+          if (rDay >= cutoff7d && rDay <= tDateStr) mergeGroup(periods['7d']);
+          if (rDay >= cutoff30d && rDay <= tDateStr) mergeGroup(periods['30d']);
+          if (!adapted.periods?.session && r.ts >= sessionStartTs) mergeGroup(periods.session);
+
+          const dObj = daily[rDay] || emptyAggregateObj();
+          mergeGroup(dObj);
+
+          daily[rDay] = dObj;
+        });
+
+        // Timezone changes do not affect these totals. Preserve history beyond recent_requests.
+        if (adapted.periods?.all) periods.all = adapted.periods.all;
+        if (adapted.periods?.session) periods.session = adapted.periods.session;
+        adapted.all_time = periods.all.summary;
+        adapted.today = periods.today.summary;
+        adapted.yesterday = periods.yesterday.summary;
+        adapted.last_7d = periods['7d'].summary;
+        adapted.last_30d = periods['30d'].summary;
+        adapted.current_session = periods.session.summary;
+        adapted.by_model = periods.all.by_model;
+        adapted.by_task = periods.all.by_task;
+        adapted.by_client = periods.all.by_client;
+        adapted.by_tenant = periods.all.by_tenant;
+        adapted.periods = periods;
+        adapted.daily = daily;
+
+        const recentDaysMap = {};
+        Object.keys(daily).sort().reverse().slice(0, 14).forEach(function (dk) {
+          recentDaysMap[dk] = daily[dk].summary;
+        });
+        adapted.recent_days = recentDaysMap;
+
+        return adapted;
+      }
+
       function fmtMoney(usdVal, cnyVal) {
         if (selectedCurrency === 'USD') {
           const u = Number(usdVal || 0);
@@ -3100,8 +3490,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (!s) return 'Carbon';
         if (s.includes('carbon')) return 'Carbon';
         if (s.includes('argon')) return 'Argon';
+        if (s.includes('helium')) return 'Helium';
+        if (s.includes('neon')) return 'Neon';
+        if (s.includes('hydrogen')) return 'Hydrogen';
         if (s.includes('3.1-pro') || s === '3-pro') return 'Gemini 3.1 Pro';
         if (s.includes('3.8-flash') || s === '3-flash') return 'Gemini 3.8 Flash';
+        if (s.includes('3.7-flash')) return 'Gemini 3.7 Flash';
+        if (s.includes('3.5-flash')) return 'Gemini 3.5 Flash';
         if (s.includes('2.5-pro')) return 'Gemini 2.5 Pro';
         if (s.includes('2.5-flash')) return 'Gemini 2.5 Flash';
         if (s.includes('enterprise-web') || s === 'auto' || s === 'default') return 'Carbon';
@@ -3567,20 +3962,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const dailyMap = (usage && usage.daily) || {};
         const dayKeys = Object.keys(dailyMap).sort();
         const picker = document.getElementById('datePickerInput');
-        if (dayKeys.length > 0) {
-          picker.min = dayKeys[0];
-          picker.max = dayKeys[dayKeys.length - 1];
-        }
-        if (selectedPeriod.startsWith('day:')) {
-          const dk = selectedPeriod.slice(4);
-          if (!dailyMap[dk]) {
-            selectedPeriod = 'all';
-            picker.value = '';
-          } else {
-            picker.value = dk;
+        if (picker) {
+          if (dayKeys.length > 0) {
+            picker.min = dayKeys[0];
+            picker.max = dayKeys[dayKeys.length - 1];
           }
-        } else {
-          picker.value = '';
+          if (selectedPeriod.startsWith('day:')) {
+            const dk = selectedPeriod.slice(4);
+            if (!dailyMap[dk]) {
+              selectedPeriod = 'all';
+              picker.value = '';
+            } else {
+              picker.value = dk;
+            }
+          } else {
+            picker.value = '';
+          }
         }
         document.querySelectorAll('#periodTabs .period-tab').forEach(function (btn) {
           btn.classList.toggle('active', btn.getAttribute('data-period') === selectedPeriod);
@@ -3608,7 +4005,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
         if (!baseRes) {
           baseRes = {
-            group: periods.all || { summary: usage.all_time || {}, by_model: usage.by_model || {}, by_task: usage.by_task || {}, by_tenant: usage.by_tenant || {} },
+            group: periods.all || { summary: usage.all_time || {}, by_model: usage.by_model || {}, by_task: usage.by_task || {}, by_client: usage.by_client || {}, by_tenant: usage.by_tenant || {} },
             label: '全部累计',
             filterDay: null,
             mode: 'all'
@@ -3616,7 +4013,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
         const baseByTenant = (baseRes.group && baseRes.group.by_tenant) || {};
         if (selectedTenant && selectedTenant !== 'all') {
-          const tGroup = baseByTenant[selectedTenant] || { summary: {}, by_model: {}, by_task: {}, errors: 0 };
+          const tGroup = baseByTenant[selectedTenant] || { summary: {}, by_model: {}, by_task: {}, by_client: {}, errors: 0 };
           return {
             group: tGroup,
             baseByTenant: baseByTenant,
@@ -3715,21 +4112,135 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         });
       }
 
-      function renderTaskBreakdown(byTask, totalRequests) {
+      function renderDailyMatrix(usage, activeFilterDay) {
+        const stage = document.getElementById('dailyMatrixStage');
+        if (!stage) return;
+        stage.replaceChildren();
+
+        const dailyMap = (usage && usage.daily) || {};
+        const todayStr = (usage && usage.today_date) || new Date().toISOString().slice(0, 10);
+
+        const cellCount = 84;
+        const anchorMs = Date.parse(todayStr + 'T00:00:00Z');
+        const cells = [];
+        if (!isNaN(anchorMs)) {
+          for (let i = cellCount - 1; i >= 0; i--) {
+            const dt = new Date(anchorMs - i * 86400000);
+            cells.push(dt.toISOString().slice(0, 10));
+          }
+        }
+
+        let maxTotal = 0.0001;
+        function pickDaySummary(dk) {
+          const dObj = dailyMap[dk] || {};
+          if (selectedTenant && selectedTenant !== 'all') {
+            const tObj = (dObj.by_tenant && dObj.by_tenant[selectedTenant]) || {};
+            return tObj.summary || {};
+          }
+          return dObj.summary || {};
+        }
+
+        cells.forEach(function (dk) {
+          const s = pickDaySummary(dk);
+          const tot = selectedCurrency === 'USD' ? Number(s.cached_equivalent_cost_usd || 0) : Number(s.cached_equivalent_cost_cny || 0);
+          if (tot > maxTotal) maxTotal = tot;
+        });
+
+        const gridWrap = document.createElement('div');
+        gridWrap.className = 'matrix-grid-wrap';
+
+        const rowContainer = document.createElement('div');
+        rowContainer.className = 'matrix-row-container';
+
+        const labels = document.createElement('div');
+        labels.className = 'matrix-labels';
+        labels.appendChild(document.createTextNode('周日'));
+        labels.appendChild(document.createTextNode('周三'));
+        labels.appendChild(document.createTextNode('周六'));
+        rowContainer.appendChild(labels);
+
+        const grid = document.createElement('div');
+        grid.className = 'matrix-grid';
+
+        cells.forEach(function (dk) {
+          const s = pickDaySummary(dk);
+          const actual = selectedCurrency === 'USD' ? Number(s.cached_equivalent_cost_usd || 0) : Number(s.cached_equivalent_cost_cny || 0);
+          const reqCnt = Number(s.requests || 0);
+          const tp = resolveTokenParts(s);
+
+          let level = 0;
+          if (reqCnt > 0) {
+            const ratio = actual / maxTotal;
+            if (ratio <= 0.2) level = 1;
+            else if (ratio <= 0.5) level = 2;
+            else if (ratio <= 0.85) level = 3;
+            else level = 4;
+          }
+
+          const cell = document.createElement('div');
+          cell.className = 'matrix-cell level-' + level + (activeFilterDay === dk ? ' selected' : '');
+          cell.title = reqCnt > 0
+            ? (dk + ' · ' + reqCnt + ' 次调用\n等效花费: ' + fmtMoney(s.cached_equivalent_cost_usd, s.cached_equivalent_cost_cny) +
+              '\n缓存命中率: ' + Number(s.cache_hit_pct || 0).toFixed(1) + '%\n累计 Token: ' + fmtLedgerTok(tp.total))
+            : (dk + ' · 无调用记录');
+
+          if (reqCnt > 0) {
+            cell.addEventListener('click', function () {
+              selectedPeriod = (selectedPeriod === 'day:' + dk) ? 'all' : ('day:' + dk);
+              if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
+            });
+          }
+          grid.appendChild(cell);
+        });
+
+        rowContainer.appendChild(grid);
+        gridWrap.appendChild(rowContainer);
+        stage.appendChild(gridWrap);
+
+        const footer = document.createElement('div');
+        footer.className = 'matrix-footer';
+
+        const leftInfo = document.createElement('span');
+        leftInfo.textContent = '近 12 周活跃矩阵图';
+        footer.appendChild(leftInfo);
+
+        const legend = document.createElement('div');
+        legend.className = 'matrix-legend';
+        const lessTxt = document.createElement('span');
+        lessTxt.textContent = '少 ';
+        legend.appendChild(lessTxt);
+        for (let l = 0; l <= 4; l++) {
+          const lCell = document.createElement('div');
+          lCell.className = 'matrix-cell level-' + l;
+          legend.appendChild(lCell);
+        }
+        const moreTxt = document.createElement('span');
+        moreTxt.textContent = ' 多';
+        legend.appendChild(moreTxt);
+        footer.appendChild(legend);
+        stage.appendChild(footer);
+      }
+
+      function renderBreakdown(group, totalRequests) {
+        const byClient = breakdownMode === 'client';
+        const buckets = byClient
+          ? (group.by_client && Object.keys(group.by_client).length ? group.by_client : { unknown: group.summary })
+          : (group.by_task || {});
         const bar = document.getElementById('taskRatioBar');
         const list = document.getElementById('taskBreakdownList');
         bar.replaceChildren();
         list.replaceChildren();
 
-        const entries = Object.keys(byTask || {})
+        const entries = Object.keys(buckets)
           .map(function (k) {
-            const item = byTask[k] || {};
-            const meta = TASK_META[k] || { label: item.label || k, color: '#94a3b8' };
+            const item = buckets[k] || {};
+            const meta = byClient ? CLIENT_META[ledgerClientKey(k)] : (TASK_META[k] || { label: item.label || k, color: '#94a3b8' });
+            const reqs = Number(item.requests || 0);
             return {
               key: k,
               label: meta.label,
               color: meta.color,
-              requests: Number(item.requests || 0),
+              requests: reqs,
               usd: Number(item.cached_equivalent_cost_usd || 0),
               cny: Number(item.cached_equivalent_cost_cny || (Number(item.cached_equivalent_cost_usd || 0) * 6.8))
             };
@@ -3737,6 +4248,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           .filter(function (x) { return x.requests > 0; })
           .sort(function (a, b) { return b.requests - a.requests; });
 
+        const hasUnknown = entries.some(function (e) { return e.key === 'unknown'; });
+        const unknownNoteEl = document.getElementById('ledgerUnknownNote');
+        if (unknownNoteEl) unknownNoteEl.hidden = !byClient || !hasUnknown;
         if (entries.length === 0 || totalRequests <= 0) {
           const empty = document.createElement('div');
           empty.className = 'muted';
@@ -3747,9 +4261,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
 
         entries.forEach(function (e) {
-          const pct = Math.max(2, (e.requests / totalRequests) * 100);
           const seg = document.createElement('div');
-          seg.style.width = pct.toFixed(1) + '%';
+          seg.style.flex = String(e.requests);
           seg.style.background = e.color;
           seg.title = e.label + ': ' + e.requests + ' 次';
           bar.appendChild(seg);
@@ -3768,7 +4281,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
           const right = document.createElement('div');
           right.className = 'task-row-right';
-          right.textContent = e.requests + ' 次 (' + Math.round((e.requests / totalRequests) * 100) + '%) · ' + fmtMoney(e.usd, e.cny);
+          const rawPct = (e.requests / totalRequests) * 100;
+          const pctTxt = rawPct < 0.1 ? '<0.1%' : (rawPct > 99.9 && rawPct < 100 ? '>99.9%' : Number(rawPct.toFixed(1)) + '%');
+          right.textContent = e.requests + ' 次 (' + pctTxt + ') · ' + fmtMoney(e.usd, e.cny);
           row.appendChild(left);
           row.appendChild(right);
           list.appendChild(row);
@@ -3779,15 +4294,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (!usage) return;
         lastUsageSnapshot = usage;
         lastCtxSnapshot = ctxMon;
-        syncPeriodControls(usage);
+        const timezoneAdaptedUsage = adaptUsageForTimezone(usage, selectedTimezone);
+        syncPeriodControls(timezoneAdaptedUsage);
         const tenantSel = document.getElementById('ledgerTenantSelect');
-        syncTenantSelectOptions(tenantSel, '全部汇总（本机 + 所有外部密钥）');
-        if (tenantSel) tenantSel.value = selectedTenant;
+        if (tenantSel) {
+          syncTenantSelectOptions(tenantSel, '全部汇总（本机 + 所有外部密钥）');
+          tenantSel.value = selectedTenant;
+        }
         const resetTenBtn = document.getElementById('ledgerResetTenantFilterBtn');
         if (resetTenBtn) resetTenBtn.hidden = (selectedTenant === 'all');
 
-        const todaySum = (usage.periods && usage.periods.today && usage.periods.today.summary) || {};
-        const allSum = (usage.periods && usage.periods.all && usage.periods.all.summary) || usage.all_time || {};
+        const todaySum = (timezoneAdaptedUsage.periods && timezoneAdaptedUsage.periods.today && timezoneAdaptedUsage.periods.today.summary) || {};
+        const allSum = (timezoneAdaptedUsage.periods && timezoneAdaptedUsage.periods.all && timezoneAdaptedUsage.periods.all.summary) || timezoneAdaptedUsage.all_time || {};
         const ovLVal = document.getElementById('ovLedgerVal');
         const ovLSub = document.getElementById('ovLedgerSub');
         if (ovLVal) ovLVal.textContent = fmtMoney(todaySum.cached_equivalent_cost_usd, todaySum.cached_equivalent_cost_cny);
@@ -3795,15 +4313,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const sideLBadge = document.getElementById('sideLedgerBadge');
         if (sideLBadge) sideLBadge.textContent = fmtMoney(allSum.cached_equivalent_cost_usd, allSum.cached_equivalent_cost_cny);
 
-        const resolved = resolveSelectedGroup(usage);
+        const resolved = resolveSelectedGroup(timezoneAdaptedUsage);
         const curSummary = (resolved.group && resolved.group.summary) || {};
         const byModel = (resolved.group && resolved.group.by_model) || {};
         const byTask = (resolved.group && resolved.group.by_task) || {};
-        const ap = usage.active_pricing || {};
-        const fx = Number(usage.usd_to_cny_rate || 6.8);
+        const ap = timezoneAdaptedUsage.active_pricing || {};
+        const fx = Number(timezoneAdaptedUsage.usd_to_cny_rate || 6.8);
 
         if (ap.display_name) {
-          const rParts = (ap.input_rate_per_1m !== undefined && ap.cached_input_rate_per_1m !== undefined && ap.output_rate_per_1m !== undefined)
+          const rParts = ap.rate_note?.startsWith('暂无参考价') ? ' · ' + ap.rate_note
+            : (ap.input_rate_per_1m !== undefined && ap.cached_input_rate_per_1m !== undefined && ap.output_rate_per_1m !== undefined)
             ? (' ($' + ap.input_rate_per_1m + ' / $' + ap.cached_input_rate_per_1m + ' / $' + ap.output_rate_per_1m + ')')
             : '';
           document.getElementById('ledgerRateBadge').textContent = friendlyModel(ap.display_name) + rParts + ' · 汇率 ' + fx;
@@ -3825,7 +4344,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (cmpCnt > 0 && mediaCnt > 0) callsThirdLabel = '专项 ' + (cmpCnt + mediaCnt);
         else if (mediaCnt > 0) callsThirdLabel = '媒体 ' + mediaCnt;
         const callsSubEl = document.getElementById('ledgerCallsSub');
-        callsSubEl.textContent = 'Codex ' + respCnt + ' / 对话 ' + chatCnt + ' / ' + callsThirdLabel;
+        callsSubEl.textContent = 'Responses ' + respCnt + ' / Chat ' + chatCnt + ' / ' + callsThirdLabel;
 
         const sumTok = resolveTokenParts(curSummary);
         const promptTokTotal = sumTok.input + sumTok.cached;
@@ -3836,8 +4355,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.getElementById('ledgerTokensMain').textContent = fmtLedgerTok(sumTok.total);
         document.getElementById('ledgerTokensSub').textContent = '输入 ' + fmtLedgerTok(sumTok.input) + ' / 输出 ' + fmtLedgerTok(sumTok.output) + ' / 缓存 ' + fmtLedgerTok(sumTok.cached);
 
-        renderDailyBars(usage, resolved.filterDay);
-        renderTaskBreakdown(byTask, reqCount);
+        renderDailyBars(timezoneAdaptedUsage, resolved.filterDay);
+        renderDailyMatrix(timezoneAdaptedUsage, resolved.filterDay);
+        renderBreakdown(resolved.group, reqCount);
 
         const tenantBody = document.getElementById('ledgerTenantBody');
         const baseByTenant = resolved.baseByTenant || {};
@@ -3918,7 +4438,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
 
         const dailyBody = document.getElementById('ledgerDailyBody');
-        const dailyObj = usage.daily || {};
+        const dailyObj = timezoneAdaptedUsage.daily || {};
         const sortedDays = Object.keys(dailyObj).sort().reverse();
         if (sortedDays.length === 0) {
           renderEmptyRow(dailyBody, 6, '暂无按日记录');
@@ -3950,16 +4470,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
 
         const recentBody = document.getElementById('ledgerRecentBody');
-        const allRecents = usage.recent_requests || [];
+        const allRecents = timezoneAdaptedUsage.recent_requests || [];
         const filteredRecents = allRecents.filter(function (r) {
           if (selectedTenant && selectedTenant !== 'all' && (r.tenant_id || 'host') !== selectedTenant) return false;
           if (resolved.filterDay) return r.day === resolved.filterDay;
-          if (resolved.mode === '7d' && usage.today_date) {
-            const cutoff = new Date(Date.parse(usage.today_date + 'T00:00:00Z') - 6 * 86400000).toISOString().slice(0, 10);
+          if (resolved.mode === '7d' && timezoneAdaptedUsage.today_date) {
+            const cutoff = new Date(Date.parse(timezoneAdaptedUsage.today_date + 'T00:00:00Z') - 6 * 86400000).toISOString().slice(0, 10);
             return (r.day || '') >= cutoff;
           }
-          if (resolved.mode === '30d' && usage.today_date) {
-            const cutoff = new Date(Date.parse(usage.today_date + 'T00:00:00Z') - 29 * 86400000).toISOString().slice(0, 10);
+          if (resolved.mode === '30d' && timezoneAdaptedUsage.today_date) {
+            const cutoff = new Date(Date.parse(timezoneAdaptedUsage.today_date + 'T00:00:00Z') - 29 * 86400000).toISOString().slice(0, 10);
             return (r.day || '') >= cutoff;
           }
           return true;
@@ -3976,7 +4496,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             const rt = resolveTokenParts(r);
             const callerPrefix = (r.tenant_id && r.tenant_id !== 'host') ? ('[' + friendlyTenantLabel(r.tenant_id, r.tenant_name) + '] ') : '';
             tr.appendChild(makeCell(tsStr));
-            tr.appendChild(makeCell(callerPrefix + tMeta.label));
+            const clientLbl = CLIENT_META[ledgerClientKey(r.client)].label;
+            tr.appendChild(makeCell(callerPrefix + clientLbl + ' · ' + tMeta.label));
             tr.appendChild(makeCell(friendlyModel(r.display_name || r.model) + ' · ' + seatTxt));
             tr.appendChild(makeCell(friendlyStrategyBadge(r.context_strategy)));
             tr.appendChild(makeCell(fmtLedgerTok(rt.total) + '（' + fmtLedgerTok(rt.input) + ' / ' + fmtLedgerTok(rt.output) + ' / ' + fmtLedgerTok(rt.cached) + '）'));
@@ -4168,7 +4689,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             }
           }
 
-          const reqHeaders = Object.assign({ 'Content-Type': 'application/json' }, headers);
+          const reqHeaders = Object.assign({ 'Content-Type': 'application/json', 'X-Bridge-Client': 'dashboard' }, headers);
           if (isQuickProbe) reqHeaders['X-Bridge-Probe'] = '1';
           const earlyPollTimer = setTimeout(refreshStatus, 280);
           const res = await fetch('/v1/chat/completions', {
@@ -4251,18 +4772,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const p = btn.getAttribute('data-period');
         if (!p) return;
         selectedPeriod = p;
-        document.getElementById('datePickerInput').value = '';
+        const picker = document.getElementById('datePickerInput');
+        if (picker) picker.value = '';
         if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
       });
-      document.getElementById('datePickerInput').addEventListener('change', function (ev) {
-        const val = ev.target.value;
-        selectedPeriod = val ? ('day:' + val) : 'all';
-        if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
-      });
-      document.getElementById('ledgerTenantSelect').addEventListener('change', function (ev) {
-        selectedTenant = ev.target.value || 'all';
-        if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
-      });
+      const pickerInput = document.getElementById('datePickerInput');
+      if (pickerInput) {
+        pickerInput.addEventListener('change', function (ev) {
+          const val = ev.target.value;
+          selectedPeriod = val ? ('day:' + val) : 'all';
+          if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
+        });
+      }
+      const tenantSelect = document.getElementById('ledgerTenantSelect');
+      if (tenantSelect) {
+        tenantSelect.addEventListener('change', function (ev) {
+          selectedTenant = ev.target.value || 'all';
+          if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
+        });
+      }
       document.getElementById('ledgerResetTenantFilterBtn').addEventListener('click', function () {
         selectedTenant = 'all';
         if (lastUsageSnapshot) renderLedger(lastUsageSnapshot, lastCtxSnapshot);
@@ -4467,7 +4995,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const baseOrigin = apiBase.endsWith('/v1') ? stripTrailingSlashes(apiBase.slice(0, -3)) : stripTrailingSlashes(apiBase);
         const statusUrl = baseOrigin + '/status';
         const keyStr = clientObj.api_key || clientObj.key_preview || '';
-        const defaultCatalog = ['gemini-4-carbon', 'gemini-4-argon', 'gemini-3.1-pro', 'gemini-3.8-flash'];
+        const defaultCatalog = ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-helium', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.1-pro', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash', 'gemini-2.5-pro'];
         if (defModel && defaultCatalog.indexOf(defModel) === -1) defaultCatalog.unshift(defModel);
         const modelList = (Array.isArray(clientObj.allowed_models) && clientObj.allowed_models.length > 0)
           ? clientObj.allowed_models
@@ -5532,7 +6060,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             qSummary.className = 'one-line-summary';
             let shortPrompt = String(r.prompt_preview || '').replace(/\s+/g, ' ').trim();
             if (shortPrompt.indexOf('[System Instructions]') === 0) {
-              shortPrompt = r.session_title ? ('[编程续聊] ' + r.session_title) : 'Codex 编程与工具执行步骤';
+              shortPrompt = r.session_title ? ('[续聊] ' + r.session_title) : '系统指令与工具执行步骤';
             }
             qSummary.textContent = (isExp ? '▴ ' : '▾ ') + (shortPrompt ? ('问：' + shortPrompt) : '常规调用完成');
             pv.appendChild(qSummary);

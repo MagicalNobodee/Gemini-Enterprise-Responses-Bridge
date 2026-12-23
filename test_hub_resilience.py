@@ -4,7 +4,7 @@ import contextlib
 
 import pytest
 
-from bridge_hub import BrowserBridgeHub, BridgeTimeoutError
+from bridge_hub import BridgeConnectionLostError, BrowserBridgeHub, BridgeTimeoutError
 
 
 def make_hub(cap=2, tabs=3):
@@ -12,6 +12,107 @@ def make_hub(cap=2, tabs=3):
     client = hub.register_http_client('test', tab_id=1)
     hub._sync_client_tabs('test', [{'tab_id': i, 'ready': True} for i in range(1, tabs + 1)])
     return hub, client
+
+
+@pytest.mark.parametrize("recovery", ["resume", "restart", "expire", "missing", "gap"])
+def test_websocket_reconnect_preserves_only_the_original_stream(recovery, monkeypatch):
+    import bridge_hub
+
+    class Socket:
+        def __init__(self):
+            self.sent = asyncio.Queue()
+
+        async def send_json(self, data):
+            await self.sent.put(data)
+
+        async def close(self, code=1000):
+            pass
+
+        async def receive(self):
+            return await asyncio.wait_for(self.sent.get(), timeout=1)
+
+    async def run():
+        if recovery == "expire":
+            monkeypatch.setattr(bridge_hub, "_WS_RECONNECT_GRACE", 0.01)
+        hub = BrowserBridgeHub(auto_spawn_tabs=False)
+        socket = Socket()
+        client = await hub.register_websocket(socket, "extension", worker_id="original")
+        assert (await socket.receive())["resume_request_ids"] == []
+        hub._sync_client_tabs("extension", [{"tab_id": 1, "ready": True}])
+        async with hub.acquire_slot() as slot:
+            with pytest.raises(RuntimeError):
+                await hub.reload_connected_extensions()
+            async with contextlib.aclosing(hub.dispatch_stream_on_slot(
+                slot, "probe", request_timeout=2,
+            )) as stream:
+                first = asyncio.create_task(anext(stream))
+                command = await socket.receive()
+                assert command["type"] == "execute_prompt"
+                request_id = command["request_id"]
+                payload = {"request_id": request_id, "tab_id": 1}
+                original = {**payload, "type": "stream_chunk", "delta": "first", "request_event_seq": 1}
+                await hub.handle_websocket_event(client, socket, original)
+                assert (await socket.receive())["request_event_seq"] == 1
+                assert await first == "first"
+
+                hub.unregister_client("extension", "ws_closed", websocket=socket)
+                assert hub.status_snapshot()["in_flight_requests"] == 1
+                new_request_ready = asyncio.create_task(hub.wait_for_ready_client())
+                await asyncio.sleep(0)
+                assert not new_request_ready.done()
+                if recovery == "expire":
+                    with pytest.raises(BridgeConnectionLostError, match="ws_closed"):
+                        await anext(stream)
+                    assert not await new_request_ready
+                    return
+
+                new_socket = Socket()
+                same_worker = recovery != "restart"
+                replacement = await hub.register_websocket(
+                    new_socket, "extension", worker_id="original" if same_worker else "restarted",
+                )
+                assert await new_request_ready
+                assert (await new_socket.receive())["resume_request_ids"] == ([request_id] if same_worker else [])
+                if not same_worker:
+                    with pytest.raises(BridgeConnectionLostError, match="worker_restarted"):
+                        await anext(stream)
+                    assert new_socket.sent.empty()
+                    return
+
+                hub.unregister_client("extension", "ws_closed", websocket=socket)
+                await hub.handle_websocket_event(client, socket, {**original, "request_event_seq": 2})
+                assert replacement.websocket is new_socket
+                assert new_socket.sent.empty()
+
+                if recovery == "missing":
+                    await hub.handle_websocket_event(replacement, new_socket, {**payload, "type": "request_lost"})
+                    with pytest.raises(BridgeConnectionLostError, match="worker_request_lost"):
+                        await anext(stream)
+                    return
+
+                await hub.handle_websocket_event(replacement, new_socket, original)
+                assert (await new_socket.receive())["request_event_seq"] == 1
+                next_seq = 3 if recovery == "gap" else 2
+                await hub.handle_websocket_event(replacement, new_socket, {
+                    **payload, "type": "request_complete", "reply": "first second", "request_event_seq": next_seq,
+                })
+                assert (await new_socket.receive())["request_event_seq"] == next_seq
+                if recovery == "gap":
+                    with pytest.raises(BridgeConnectionLostError, match="reply_sequence_gap"):
+                        await anext(stream)
+                    return
+
+                await hub.handle_websocket_event(replacement, new_socket, {
+                    **payload, "type": "request_complete", "reply": "first second", "request_event_seq": 2,
+                })
+                assert (await new_socket.receive())["request_event_seq"] == 2
+                assert [part async for part in stream] == [" second"]
+                assert slot.completed_requests == 1
+        assert hub.status_snapshot()["in_flight_requests"] == 0
+        await hub.reload_connected_extensions()
+        assert await new_socket.receive() == {"type": "reload_extension", "when_idle": True}
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("cap,tabs", [(2, 5), (10, 12)])
@@ -193,6 +294,65 @@ def test_unchanged_progress_cannot_keep_request_alive_forever():
     asyncio.run(run())
 
 
+def test_confirmed_submit_gets_its_own_window_for_first_reply():
+    async def run():
+        hub, client = make_hub()
+
+        async def receive():
+            async with hub.acquire_slot() as slot:
+                return await hub.dispatch_complete_on_slot(slot, 'test', request_timeout=.24)
+
+        task = asyncio.create_task(receive())
+        cmd = await client.command_queue.get()
+        request = {'request_id': cmd['request_id']}
+        await asyncio.sleep(.14)
+        await hub.handle_browser_event('test', {**request, 'type': 'request_progress', 'submitted': True})
+        await asyncio.sleep(.14)
+        await hub.handle_browser_event('test', {**request, 'type': 'request_complete', 'reply': 'complete'})
+        assert await task == 'complete'
+
+    asyncio.run(run())
+
+
+def test_repeated_submit_progress_only_grants_one_window_while_real_growth_extends():
+    async def run():
+        hub, client = make_hub()
+
+        async def stalled_after_submit():
+            async with hub.acquire_slot() as slot:
+                return await hub.dispatch_complete_on_slot(slot, 'stalled', request_timeout=.16)
+
+        stalled_task = asyncio.create_task(stalled_after_submit())
+        cmd1 = await client.command_queue.get()
+        req1 = {'request_id': cmd1['request_id']}
+        await asyncio.sleep(.10)
+        await hub.handle_browser_event('test', {**req1, 'type': 'request_progress', 'submitted': True})
+        await asyncio.sleep(.10)
+        await hub.handle_browser_event('test', {**req1, 'type': 'request_progress', 'submitted': True})
+        with pytest.raises(BridgeTimeoutError):
+            await asyncio.wait_for(stalled_task, .30)
+        assert (await client.command_queue.get())['type'] == 'cancel_request'
+
+        async def growing_generation():
+            async with hub.acquire_slot() as slot:
+                return await hub.dispatch_complete_on_slot(slot, 'long', request_timeout=.16)
+
+        long_task = asyncio.create_task(growing_generation())
+        cmd2 = await client.command_queue.get()
+        req2 = {'request_id': cmd2['request_id']}
+        await asyncio.sleep(.10)
+        await hub.handle_browser_event('test', {**req2, 'type': 'request_progress', 'submitted': True})
+        await asyncio.sleep(.10)
+        await hub.handle_browser_event('test', {**req2, 'type': 'request_progress', 'submitted': True, 'dom_len': 12})
+        await asyncio.sleep(.10)
+        await hub.handle_browser_event('test', {**req2, 'type': 'stream_chunk', 'delta': 'long '})
+        await asyncio.sleep(.10)
+        await hub.handle_browser_event('test', {**req2, 'type': 'request_complete', 'reply': 'long answer'})
+        assert await long_task == 'long answer'
+
+    asyncio.run(run())
+
+
 def test_reply_from_wrong_client_or_tab_is_ignored():
     async def run():
         hub, client = make_hub()
@@ -339,5 +499,87 @@ def test_custom_parallel_tabs_wakes_waiters_and_rejects_unlimited_zero():
 
         with pytest.raises(ValueError):
             await hub2.set_max_parallel_tabs(0)
+
+    asyncio.run(run())
+
+
+def test_same_browser_duplicate_extension_clients_deduplicated():
+    from bridge_hub import (
+        BrowserBridgeHub,
+        CANONICAL_MAC_EXTENSION_ID,
+        LEGACY_SYMLINK_EXTENSION_ID,
+    )
+
+    class DummyWs:
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, data):
+            self.sent.append(data)
+
+        async def close(self, code=1000):
+            pass
+
+    async def run():
+        hub = BrowserBridgeHub(max_parallel_tabs=10)
+        ws_dup = DummyWs()
+        ws_canon = DummyWs()
+        tabs_payload = [
+            {
+                "tab_id": 1522562100 + i,
+                "tab_url": f"https://vertexaisearch.cloud.google.com/u/1/home/cid/demo/r/session/s-{i}",
+                "tab_title": f"Session {i}",
+                "ready": True,
+                "captured_rpc": True,
+            }
+            for i in range(1, 11)
+        ]
+
+        await hub.register_websocket(ws_dup, client_id="ext-legacy", extension_id=LEGACY_SYMLINK_EXTENSION_ID)
+        await hub.handle_browser_event(
+            "ext-legacy",
+            {
+                "type": "tab_status",
+                "extension_id": LEGACY_SYMLINK_EXTENSION_ID,
+                "max_parallel_tabs": 10,
+                "capabilities": ["multi_tab", "spawn_tab"],
+                "tabs": tabs_payload,
+            },
+        )
+        hub.restore_slot_affinity("ext-legacy:1522562101", "host::thread-1", last_used_at=10.0, owner_tenant_id="host")
+        assert hub.status_snapshot()["connected_tabs"] == 10
+
+        await hub.register_websocket(ws_canon, client_id="ext-canon", extension_id=CANONICAL_MAC_EXTENSION_ID)
+        ack = await hub.handle_browser_event(
+            "ext-canon",
+            {
+                "type": "tab_status",
+                "extension_id": CANONICAL_MAC_EXTENSION_ID,
+                "max_parallel_tabs": 10,
+                "capabilities": ["multi_tab", "spawn_tab"],
+                "tabs": tabs_payload,
+            },
+        )
+        assert ack["type"] == "ack"
+        snap = hub.status_snapshot()
+        assert snap["connected_tabs"] == 10
+        assert snap["max_parallel_tabs"] == 10
+        assert len(snap["clients"]) == 1
+        assert snap["clients"][0]["client_id"] == "ext-canon"
+        assert hub.get_affinity_slot_key("host::thread-1") == "ext-canon:1522562101"
+        assert any(m.get("type") == "duplicate_extension_detected" for m in ws_dup.sent)
+
+        dup_reply = await hub.handle_browser_event(
+            "ext-legacy",
+            {
+                "type": "heartbeat",
+                "extension_id": LEGACY_SYMLINK_EXTENSION_ID,
+                "max_parallel_tabs": 10,
+                "tabs": tabs_payload,
+            },
+        )
+        assert dup_reply["type"] == "duplicate_extension_detected"
+        assert dup_reply["primary_client_id"] == "ext-canon"
+        assert hub.status_snapshot()["connected_tabs"] == 10
 
     asyncio.run(run())
