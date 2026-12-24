@@ -116,6 +116,7 @@ class WorkerSlot:
     in_flight_request_id: Optional[str] = None
     waiting_count: int = 0
     last_dispatch_submitted: bool = False
+    last_first_work_ms: Optional[int] = None
     last_dispatch_tab_reset: bool = False
     last_open_session_redirected: bool = False
     last_open_session_error: str = ""
@@ -1245,6 +1246,9 @@ class BrowserBridgeHub:
             slot = self._slots.get(inflight.slot_key)
             if slot is not None:
                 slot.completed_requests += 1
+                fw_raw = data.get("first_work_ms")
+                if isinstance(fw_raw, (int, float)) and fw_raw > 0:
+                    slot.last_first_work_ms = int(round(fw_raw))
                 if data.get("tab_url"):
                     slot.tab_url = str(data["tab_url"])
                 if data.get("tab_title"):
@@ -2097,6 +2101,7 @@ class BrowserBridgeHub:
         """Execute a prompt on an already-acquired `WorkerSlot` without blocking other slots."""
         self._total_requests += 1
         slot.last_dispatch_submitted = False
+        slot.last_first_work_ms = None
         slot.last_dispatch_tab_reset = False
         sanitized_prompt = prompt.replace("\x00", "")
         client = self._clients.get(slot.client_id)
@@ -2299,6 +2304,7 @@ class BrowserBridgeHub:
                 if "cancel_ack" not in client.capabilities:
                     await asyncio.sleep(0.45)
                 slot.last_dispatch_submitted = False
+                slot.last_first_work_ms = None
                 slot.last_dispatch_tab_reset = False
                 continue
             break

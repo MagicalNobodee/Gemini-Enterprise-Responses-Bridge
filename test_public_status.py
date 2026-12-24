@@ -113,7 +113,8 @@ def test_public_ping_online_offline_and_zero_privacy_leak(tmp_path: Path) -> Non
             requested_model="gemini-4-carbon",
             prompt_tokens=120,
             completion_tokens=80,
-            duration_ms=4280,
+            duration_ms=703706,
+            first_response_ms=1850,
             tenant_id=created_client["client_id"],
             tenant_name="VIP-Secret-Customer",
             client_ip="198.51.100.199",
@@ -177,7 +178,11 @@ def test_public_ping_online_offline_and_zero_privacy_leak(tmp_path: Path) -> Non
         ]
         assert "gemini-enterprise-web" not in monitors
         assert monitors["gemini-4-carbon"]["is_primary"] is True
-        assert monitors["gemini-4-carbon"]["chat_latency_ms"] == 4280
+        assert monitors["gemini-4-carbon"]["chat_latency_ms"] == 1850
+        assert monitors["gemini-4-carbon"]["chat_latency_source"] == "passive_real"
+        # Uncalled models must NOT borrow another model's latency
+        assert monitors["gemini-3.8-flash"]["chat_latency_ms"] is None
+        assert monitors["gemini-3.8-flash"]["chat_latency_source"] == "awaiting_traffic"
         assert monitors["gemini-4-carbon"]["state"] == "up"
         assert len(monitors["gemini-4-carbon"]["ticks"]) == 60
 
@@ -374,3 +379,33 @@ def test_tunnel_dns_negative_cache_doh_fallback_and_status_consistency(tmp_path:
     assert code == 200
     assert '"status":"ok"' in body
     assert cache["fresh-quick-node.trycloudflare.com"] == "104.16.132.229"
+
+
+def test_first_response_latency_filters_legacy_and_non_chat_and_does_not_borrow(tmp_path: Path) -> None:
+    from usage_ledger import UsageLedger
+
+    ledger = UsageLedger(storage_path=str(tmp_path / "ledger.json"))
+    # Legacy record without first_response_ms must NOT pollute chat_latency_ms with huge duration_ms
+    ledger.record_request(requested_model="gemini-4-carbon", task_type="responses", duration_ms=750000)
+    # Image task must NOT pollute chat_latency_ms
+    ledger.record_request(
+        requested_model="gemini-4-carbon", task_type="image_gen", duration_ms=40000, first_response_ms=25000
+    )
+    # Three real chat/responses turns with start-of-work latency (median = 1800ms)
+    for ms in (1200, 1800, 2900):
+        ledger.record_request(
+            requested_model="gemini-4-carbon", task_type="responses", duration_ms=300000, first_response_ms=ms
+        )
+
+    monitor = PublicStatusMonitor(storage_path=str(tmp_path / "status.json"))
+    snap = monitor.build_public_snapshot(
+        online=True,
+        busy=False,
+        public_origin="https://edge-check.trycloudflare.com",
+        usage_ledger=ledger,
+    )
+    monitors = {m["id"]: m for m in snap["monitors"]}
+    assert monitors["gemini-4-carbon"]["chat_latency_ms"] == 1800
+    assert monitors["gemini-4-carbon"]["chat_latency_source"] == "passive_real"
+    assert monitors["gemini-4-neon"]["chat_latency_ms"] is None
+    assert monitors["gemini-4-neon"]["chat_latency_source"] == "awaiting_traffic"

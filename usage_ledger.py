@@ -1090,6 +1090,7 @@ class UsageLedger:
         context_tokens: Optional[int] = None,
         context_limit: Optional[int] = None,
         duration_ms: int = 0,
+        first_response_ms: Optional[int] = None,
         as_of_date: Optional[Union[date, datetime, str]] = None,
         tenant_id: str = "host",
         client: str = "unknown",
@@ -1232,6 +1233,9 @@ class UsageLedger:
             "cached_input_rate_per_1m": rate.cached_input_per_1m,
             "output_rate_per_1m": rate.output_per_1m,
             "duration_ms": max(0, int(duration_ms or 0)),
+            "first_response_ms": (
+                int(first_response_ms) if first_response_ms is not None and int(first_response_ms) > 0 else None
+            ),
         }
 
         with self._lock:

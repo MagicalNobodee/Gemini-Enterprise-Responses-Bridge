@@ -196,15 +196,18 @@
     return CHAT_RPC_PATTERNS.some((re) => re.test(url));
   }
 
-  function extractStructuredPieces(node, outTexts, outCitations) {
+  function extractStructuredPieces(node, outTexts, outCitations, meta = null) {
     if (!node || typeof node !== "object") {
       return;
     }
     // A thought flag applies to its entire subtree, not just its direct text field.
-    if (node.thought === true || node.isThought === true || node.role === "thought" || node.type === "thought") return;
+    if (node.thought === true || node.isThought === true || node.role === "thought" || node.type === "thought") {
+      if (meta) meta.sawThought = true;
+      return;
+    }
     if (Array.isArray(node)) {
       for (const item of node) {
-        extractStructuredPieces(item, outTexts, outCitations);
+        extractStructuredPieces(item, outTexts, outCitations, meta);
       }
       return;
     }
@@ -212,7 +215,9 @@
     // Vertex AI Search / Agentspace groundedContent.content: { text, thought }
     if (node.groundedContent && node.groundedContent.content) {
       const contentObj = node.groundedContent.content;
-      if (!contentObj.thought && typeof contentObj.text === "string" && contentObj.text) {
+      if (contentObj.thought && typeof contentObj.text === "string" && contentObj.text) {
+        if (meta) meta.sawThought = true;
+      } else if (!contentObj.thought && typeof contentObj.text === "string" && contentObj.text) {
         outTexts.push({ text: contentObj.text, snapshot: false });
       }
     } else if (
@@ -226,7 +231,9 @@
       Array.isArray(node.parts)
     ) {
       for (const p of node.parts) {
-        if (p && !p.thought && typeof p.text === "string" && p.text) {
+        if (p && p.thought && typeof p.text === "string" && p.text) {
+          if (meta) meta.sawThought = true;
+        } else if (p && !p.thought && typeof p.text === "string" && p.text) {
           outTexts.push({ text: p.text, snapshot: false });
         }
       }
@@ -691,7 +698,11 @@
     }
     const texts = [];
     const refs = [];
-    extractStructuredPieces(jsonObj, texts, refs);
+    const meta = { sawThought: false };
+    extractStructuredPieces(jsonObj, texts, refs, meta);
+    if ((meta.sawThought || texts.some((p) => p && p.text)) && !job.firstWorkAt) {
+      job.firstWorkAt = Date.now();
+    }
     if (streamToken && !job.primaryStreamToken && texts.some((p) => p && p.text)) {
       job.primaryStreamToken = streamToken;
     }
@@ -988,6 +999,7 @@
           : null;
       if (curJob) {
         curJob.submissionStarted = true;
+        if (!curJob.submittedAt) curJob.submittedAt = Date.now();
       }
       let response;
       try {
@@ -1046,6 +1058,7 @@
       ) {
         const jobRef = candidateJob;
         jobRef.submissionStarted = true;
+        if (!jobRef.submittedAt) jobRef.submittedAt = Date.now();
         let lastProcessedIdx = 0;
         const xhrToken = Symbol("xhr_stream");
         this.addEventListener("readystatechange", () => {
@@ -3265,8 +3278,17 @@
   const mainPromptReassembly = new Map();
 
   function emitRequestComplete(payload) {
+    const timingJob = activeJob && activeJob.requestId === payload.request_id ? activeJob : null;
+    const computedFirstWorkMs =
+      payload.first_work_ms === undefined &&
+      timingJob &&
+      timingJob.submittedAt > 0 &&
+      timingJob.firstWorkAt >= timingJob.submittedAt
+        ? Math.max(1, timingJob.firstWorkAt - timingJob.submittedAt)
+        : payload.first_work_ms;
     const enrichedPayload = {
       ...payload,
+      ...(computedFirstWorkMs > 0 ? { first_work_ms: computedFirstWorkMs } : {}),
       tab_url:
         payload.tab_url ||
         (typeof window !== "undefined" && window.location ? String(window.location.href || "") : ""),
@@ -3351,6 +3373,8 @@
       requestId,
       cancelled: false,
       awaitingRpc: false,
+      submittedAt: 0,
+      firstWorkAt: 0,
       primaryStreamToken: null,
       activeStreams: new Set(),
       networkText: "",
@@ -3513,6 +3537,7 @@
         baselineCount
       );
       promptSubmitted = true;
+      if (!job.submittedAt) job.submittedAt = Date.now();
       emitToIsolated({
         type: "request_progress",
         request_id: requestId,
@@ -3602,8 +3627,12 @@
         const generating = isPageStillGenerating();
         if (generating) {
           lastActivityAt = Date.now();
+          if (!job.firstWorkAt) job.firstWorkAt = Date.now();
         } else if (countIncompleteResponseBanners() > baselineIncompleteBanners) {
           throw new Error("ERR_GEMINI_INCOMPLETE_RESPONSE: Gemini 网页生成中途中断，未完成本次回复。");
+        }
+        if (sawDomGrowth && !job.firstWorkAt) {
+          job.firstWorkAt = Date.now();
         }
         if (
           (generating || sawDomGrowth || job.networkText.length > 0) &&

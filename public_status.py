@@ -377,21 +377,22 @@ class PublicStatusMonitor:
                 continue
             ts = int(rec.get("ts") or 0)
             ok = str(rec.get("status") or "ok") == "ok" and status_code < 500
-            dur = max(0, int(rec.get("duration_ms") or 0))
+            first_ms = max(0, int(rec.get("first_response_ms") or 0))
             task_type = str(rec.get("task_type") or "chat")
             canonical = resolve_canonical_billing_model(
                 requested_model=str(rec.get("requested_model") or rec.get("model") or "")
             )
 
-            if ok and dur > 0 and task_type in {"chat", "responses"}:
-                chat_durations.append(dur)
+            is_chat_task = task_type in {"chat", "responses"}
+            if ok and first_ms > 0 and is_chat_task:
+                chat_durations.append(first_ms)
                 if last_chat_ts is None or ts > last_chat_ts:
                     last_chat_ts = ts
 
             tick_item = {
                 "ts": ts,
                 "state": "up" if ok else "down",
-                "chat_ms": dur if (ok and dur > 0) else None,
+                "chat_ms": first_ms if (ok and first_ms > 0 and is_chat_task) else None,
             }
             gateway_call_ticks.append(tick_item)
             if ts >= cutoff_7d:
@@ -399,7 +400,7 @@ class PublicStatusMonitor:
 
         gateway_chat_ms: Optional[int] = None
         if chat_durations:
-            recent_window = chat_durations[-5:]
+            recent_window = chat_durations[-15:]
             gateway_chat_ms = int(round(statistics.median(recent_window)))
 
         model_summaries: Dict[str, Dict[str, Any]] = {}
@@ -408,7 +409,7 @@ class PublicStatusMonitor:
             up_n = sum(1 for x in items if x["state"] == "up")
             tot_n = len(items)
             model_summaries[m_key] = {
-                "chat_latency_ms": int(round(statistics.median(ok_durs[-5:]))) if ok_durs else None,
+                "chat_latency_ms": int(round(statistics.median(ok_durs[-15:]))) if ok_durs else None,
                 "calls_7d": tot_n,
                 "success_rate_7d": round((up_n / tot_n) * 100.0, 2) if tot_n > 0 else None,
                 "last_state": items[-1]["state"] if items else "up",
@@ -491,7 +492,8 @@ class PublicStatusMonitor:
             else:
                 card_state = "up"
 
-            m_chat_ms = m_stat.get("chat_latency_ms") or gateway_chat_ms
+            # Never borrow another model's latency when this model has no sampled calls.
+            m_chat_ms = m_stat.get("chat_latency_ms")
             m_uptime = (
                 uptime_7d
                 if m_stat.get("success_rate_7d") is None
@@ -1417,7 +1419,7 @@ def get_public_status_html() -> str:
         <span class="sec-name">OpenAI 兼容接口</span>
         <span class="count-chip" id="monitorCountChip">4 个监控</span>
       </div>
-      <span class="sec-note">每分钟零消耗检测网关在线状态 · 对话延迟取自真实调用</span>
+      <span class="sec-note">每分钟零消耗检测网关在线状态 · 开始响应取自真实调用（发出到模型开始思考）</span>
     </div>
 
     <main class="cards-grid" id="cardsGrid"></main>
@@ -1642,7 +1644,7 @@ def get_public_status_html() -> str:
       }
 
       function fmtChatMs(ms) {
-        if (ms === null || ms === undefined || ms <= 0) return '待采样';
+        if (ms === null || ms === undefined || ms <= 0) return '暂无调用';
         if (ms >= 10000) return (ms / 1000).toFixed(1) + 's (' + ms + 'ms)';
         return ms + 'ms';
       }
@@ -1746,10 +1748,10 @@ def get_public_status_html() -> str:
           boxChat.className = 'metric-box';
           var lblChat = document.createElement('div');
           lblChat.className = 'metric-label';
-          lblChat.textContent = '💬 对话延迟';
+          lblChat.textContent = '🧠 开始响应';
           var valChat = document.createElement('div');
           var cMs = m.chat_latency_ms;
-          valChat.className = 'metric-val' + (!cMs ? ' muted' : (cMs > 20000 ? ' warn' : ''));
+          valChat.className = 'metric-val' + (!cMs ? ' muted' : (cMs > 15000 ? ' warn' : ''));
           valChat.textContent = fmtChatMs(cMs);
           boxChat.appendChild(lblChat);
           boxChat.appendChild(valChat);

@@ -3042,6 +3042,7 @@ def create_app(
                         context_tokens=slot_ctx.get("total_context_tokens"),
                         context_limit=slot_ctx.get("context_limit_tokens"),
                         duration_ms=int((time.monotonic() - req_started_mono) * 1000),
+                        first_response_ms=slot.last_first_work_ms,
                     )
                     slot_header_val = slot.slot_key
             except BridgeUnavailableError as exc:
@@ -3567,6 +3568,7 @@ def create_app(
                             context_tokens=slot_ctx.get("total_context_tokens"),
                             context_limit=slot_ctx.get("context_limit_tokens"),
                             duration_ms=int((time.monotonic() - req_started_mono) * 1000),
+                            first_response_ms=slot.last_first_work_ms,
                         )
             except (BridgeUnavailableError, BridgeTimeoutError, BridgeExecutionError, ToolProtocolError, BrowserTaskFailure) as exc:
                 distribution.record_usage(principal, error=True)
